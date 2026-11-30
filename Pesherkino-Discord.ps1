@@ -1,5 +1,5 @@
 $Action = "Menu"
-$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable")
+$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect")
 
 if ($args.Count -gt 0) {
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -116,7 +116,7 @@ function Write-C {
 function Show-Header {
     Clear-Host
     Write-Host "PESHERKINO " -NoNewline -ForegroundColor White
-    Write-Accent "DISCORD"
+    Write-Accent "FIX"
     Write-Host "Работаем ради вас" -ForegroundColor Gray
     Write-Host ("─" * (Get-TuiWidth)) -ForegroundColor DarkGray
     Write-Host ""
@@ -1105,6 +1105,54 @@ function Get-ProxySnapshot {
     }
     return $script:ProxySnapshot
 }
+function Get-SystemSummary {
+    $isAdmin = $false
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {}
+    $windows = "Windows"
+    try { $windows = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption } catch {
+        try { $windows = [Environment]::OSVersion.Version.ToString() } catch {}
+    }
+    $winState = "$windows · " + (if($isAdmin){"Администратор"}else{"обычный запуск"})
+    $networkOk=$false; $dnsOk=$false
+    try { $networkOk=Test-NetConnection -ComputerName "1.1.1.1" -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue } catch {}
+    try { $dnsOk=([System.Net.Dns]::GetHostAddresses("discord.com").Count -gt 0) } catch {}
+    $netState = "Интернет: " + (if($networkOk){"доступен"}else{"нет"}) + " · DNS: " + (if($dnsOk){"OK"}else{"ошибка"})
+    return [pscustomobject]@{Windows=$winState;WindowsColor=if($isAdmin){[ConsoleColor]::Green}else{[ConsoleColor]::Yellow};Network=$netState;NetworkColor=if($networkOk -and $dnsOk){[ConsoleColor]::Green}else{[ConsoleColor]::Red}}
+}
+
+function Select-ProxyServer {
+    Show-Header
+    Write-C "Проверяю доступность прокси-серверов..." Cyan
+    $snapshot = Get-ProxySnapshot -Refresh
+    foreach($candidate in $script:ProxyCandidates) {
+        $color=if($candidate.Success){[ConsoleColor]::Green}else{[ConsoleColor]::Red}
+        $mark=if($candidate.Host -eq $script:ProxyHost){" ← выбран"}else{""}
+        Write-C ("{0} · {1} · {2} мс{3}" -f $candidate.Host,(if($candidate.Success){"доступен"}else{"ошибка"}),$candidate.LatencyMs,$mark) $color
+        if(-not $candidate.Success){Write-C ("  "+$candidate.Detail) DarkGray}
+    }
+    $available=@($script:ProxyCandidates|Where-Object {$_.Success})
+    if($available.Count -eq 0){Write-C "Нет доступных серверов." Red;return}
+    Write-Host ""
+    Write-C "Введите номер сервера или Enter для автоматического выбора:" Yellow
+    for($i=0;$i -lt $available.Count;$i++){Write-C ("{0}. {1} ({2} мс)" -f ($i+1),$available[$i].Host,$available[$i].LatencyMs) White}
+    $choice=Read-Host
+    if([string]::IsNullOrWhiteSpace($choice)){return}
+    $index=0
+    if([int]::TryParse($choice,[ref]$index) -and $index -ge 1 -and $index -le $available.Count){
+        $selected=$available[$index-1]
+        $script:ProxyHost=$selected.Host;$script:ProxyUri=$selected.Uri
+        $script:ProxySnapshot.SelectedHost=$selected.Host
+        $script:ProxySnapshot.SelectedLatencyMs=$selected.LatencyMs
+        $script:ProxySnapshot.State="Работает · $($selected.Host) · $($selected.LatencyMs) мс"
+        $script:ProxySnapshot.Color=[ConsoleColor]::Green
+        Write-C "Выбран сервер $($selected.Host)." Green
+    } else {Write-C "Некорректный выбор." Yellow}
+}
+
 function Get-MenuSnapshot {
     param([switch]$RefreshNetwork, [switch]$SkipNetwork)
     $dirs = @(Get-ActiveDiscordDirs)
@@ -1138,6 +1186,10 @@ function Get-MenuSnapshot {
     if (-not $SkipNetwork) { $network = Get-ProxySnapshot -Refresh:$RefreshNetwork }
     return [pscustomobject]@{
         ProxyState = if ($network) { $network.State } else { "Не проверен" }
+        SystemState = (Get-SystemSummary).Windows
+        SystemColor = (Get-SystemSummary).WindowsColor
+        NetworkState = (Get-SystemSummary).Network
+        NetworkColor = (Get-SystemSummary).NetworkColor
         ProxyColor = if ($network) { $network.Color } else { [ConsoleColor]::Gray }
         DiscordState = if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" }
         DiscordColor = if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
@@ -2196,6 +2248,7 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал работать"; Action = "Repair" },
         [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Прокси, API и сервер загрузки"; Action = "Status" },
         [pscustomobject]@{ Key = "4"; Label = "Сохранить отчёт"; Hint = "Для обращения в поддержку"; Action = "Report" },
+        [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
         [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help" },
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
         [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
@@ -2272,6 +2325,8 @@ function Draw-MainMenu {
     Write-TuiStatus "Discord" $Snapshot.DiscordState $Snapshot.DiscordColor $w
     Write-TuiStatus "Telegram Web Fix" $Snapshot.TelegramWebState $Snapshot.TelegramWebColor $w
     Write-TuiStatus "Подключение" $Snapshot.DroverState $Snapshot.DroverColor $w
+    Write-TuiStatus "Windows" $Snapshot.SystemState $Snapshot.SystemColor $w
+    Write-TuiStatus "Сеть / DNS" $Snapshot.NetworkState $Snapshot.NetworkColor $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     $rows = @()
     for ($i = 0; $i -lt $items.Count; $i++) {
@@ -2329,6 +2384,7 @@ function Invoke-MenuAction {
         "TelegramFix" { Set-TelegramWebFix }
         "TelegramStatus" { Show-TelegramWebStatus }
         "TelegramDisable" { Disable-TelegramWebFix }
+        "ProxySelect" { Select-ProxyServer }
         "Uninstall" { Uninstall-PesherkinoDiscord }
     }
 }
@@ -2339,6 +2395,7 @@ function Show-FallbackMenu {
         $snapshot = Get-MenuSnapshot
         Write-C ("Прокси: " + $snapshot.ProxyState) $snapshot.ProxyColor
         Write-C ("Discord: " + $snapshot.DiscordState + "; Telegram Web Fix: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState) White
+        Write-C ("Windows: " + $snapshot.SystemState + "; сеть/DNS: " + $snapshot.NetworkState) $snapshot.NetworkColor
         $items = @(Get-MenuItems $snapshot)
         foreach ($item in $items) {
             if ($item.Key -in @("5","7","9","0")) { Write-C ("─" * (Get-TuiWidth)) DarkGray }
@@ -2425,6 +2482,7 @@ try {
         "TelegramFix" { Set-TelegramWebFix }
         "TelegramStatus" { Show-TelegramWebStatus }
         "TelegramDisable" { Disable-TelegramWebFix }
+        "ProxySelect" { Select-ProxyServer }
         default { Show-Menu }
     }
 }
