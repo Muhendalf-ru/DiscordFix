@@ -745,7 +745,7 @@ function Test-ProxyDiscordApi {
         return [pscustomobject]@{
             Success = $success
             StatusCode = $statusCode
-            StatusLine = if ($success) { "Discord API HTTP 200" } else { "Unexpected Discord API response" }
+            StatusLine = $(if ($success) { "Discord API HTTP 200" } else { "Unexpected Discord API response" })
             ElapsedMs = [int]$watch.ElapsedMilliseconds
         }
     }
@@ -844,7 +844,7 @@ function Download-Drover {
     return @{
         Version = $release.tag_name
         Dll = $dll.FullName
-        Packet = if ($packet) { $packet.FullName } else { $null }
+        Packet = $(if ($packet) { $packet.FullName } else { $null })
     }
 }
 
@@ -1099,8 +1099,8 @@ function Get-ProxySnapshot {
     $script:ProxySnapshot = [pscustomobject]@{
         CheckedAt = [DateTime]::UtcNow
         Candidates = $candidates
-        SelectedHost = if ($selected) { $selected.Host } else { $null }
-        SelectedLatencyMs = if ($selected) { $selected.LatencyMs } else { 0 }
+        SelectedHost = $(if ($selected) { $selected.Host } else { $null })
+        SelectedLatencyMs = $(if ($selected) { $selected.LatencyMs } else { 0 })
         Discord = $discordResult
         Blocked = $blockedResult
         State = $state
@@ -1196,14 +1196,14 @@ function Get-MenuSnapshot {
     $network = $script:ProxySnapshot
     if (-not $SkipNetwork) { $network = Get-ProxySnapshot -Refresh:$RefreshNetwork }
     return [pscustomobject]@{
-        ProxyState = if ($network) { $network.State } else { "Не проверен" }
+        ProxyState = $(if ($network) { $network.State } else { "Не проверен" })
         SystemState = (Get-SystemSummary).Windows
         SystemColor = (Get-SystemSummary).WindowsColor
         NetworkState = (Get-SystemSummary).Network
         NetworkColor = (Get-SystemSummary).NetworkColor
-        ProxyColor = if ($network) { $network.Color } else { [ConsoleColor]::Gray }
-        DiscordState = if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" }
-        DiscordColor = if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
+        ProxyColor = $(if ($network) { $network.Color } else { [ConsoleColor]::Gray })
+        DiscordState = $(if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" })
+        DiscordColor = $(if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray })
         TelegramWebState = $telegramWebState
         TelegramWebColor = $telegramWebColor
         DroverState = $droverState; DroverColor = $droverColor
@@ -1237,7 +1237,7 @@ function Show-Status {
     $download = Test-DiscordWebRequest -Uri $DiscordDownloadUrl -Method Head
     $script:LastDiagnostic = @(
         [pscustomobject]@{ Name = "Прокси → discord.com"; Good = $network.Discord.Success; Code = $network.Discord.StatusCode; Detail = $network.Discord.StatusLine },
-        [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }; Detail = if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" } },
+        [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = $(if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }); Detail = $(if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" }) },
         [pscustomobject]@{ Name = "Gateway · CONNECT"; Good = $gateway.Success; Code = $gateway.StatusCode; Detail = $gateway.StatusLine },
         [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $api.Detail },
         [pscustomobject]@{ Name = "Установщик · HTTPS и CDN"; Good = $download.Success; Code = $download.StatusCode; Detail = $download.Detail }
@@ -1819,7 +1819,7 @@ function Get-TelegramWebState {
         IsActive = ($hasMarker -and $mappedIps.Count -gt 0)
         MappedIps = @($mappedIps)
         ConfiguredIp = $configuredIp
-        CheckIp = if ($mappedIps.Count -gt 0) { $mappedIps[0] } else { $configuredIp }
+        CheckIp = $(if ($mappedIps.Count -gt 0) { $mappedIps[0] } else { $configuredIp })
         BackupPath = $backupPath
         HasBackup = (Test-Path -LiteralPath $backupPath -PathType Leaf)
         LastBackupPath = $lastBackupPath
