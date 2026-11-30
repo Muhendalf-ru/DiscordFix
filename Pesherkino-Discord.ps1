@@ -23,6 +23,8 @@ if ($args.Count -gt 0) {
 }
 
 $ErrorActionPreference = "Stop"
+# Отключаем встроенные progress-окна PowerShell, чтобы они не перекрывали текстовый интерфейс.
+$ProgressPreference = "SilentlyContinue"
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = [Console]::OutputEncoding
