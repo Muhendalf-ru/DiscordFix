@@ -1122,7 +1122,25 @@ function Get-SystemSummary {
     $adminLabel = if ($isAdmin) { "Администратор" } else { "обычный запуск" }
     $winState = "$windows · $adminLabel"
     $networkOk=$false; $dnsOk=$false
-    try { $networkOk=Test-NetConnection -ComputerName "1.1.1.1" -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue } catch {}
+    # Не используем Test-NetConnection: он выводит собственный progress UI поверх TUI меню.
+    # Проверяем TCP напрямую, с ограниченным таймаутом и без вывода в консоль.
+    $tcp = $null
+    $connectResult = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $connectResult = $tcp.BeginConnect("1.1.1.1",443,$null,$null)
+        if ($connectResult.AsyncWaitHandle.WaitOne(1800,$false)) {
+            $tcp.EndConnect($connectResult)
+            $networkOk = $true
+        }
+    } catch {
+        $networkOk = $false
+    } finally {
+        if ($connectResult -and $connectResult.AsyncWaitHandle) {
+            $connectResult.AsyncWaitHandle.Close()
+        }
+        if ($tcp) { $tcp.Close() }
+    }
     try { $dnsOk=([System.Net.Dns]::GetHostAddresses("discord.com").Count -gt 0) } catch {}
     $internetLabel = if ($networkOk) { "доступен" } else { "нет" }
     $dnsLabel = if ($dnsOk) { "OK" } else { "ошибка" }
