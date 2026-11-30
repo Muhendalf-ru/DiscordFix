@@ -27,7 +27,7 @@ try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = [Console]::OutputEncoding
 } catch {}
-try { $Host.UI.RawUI.WindowTitle = "Pesherkino Discord" } catch {}
+try { $Host.UI.RawUI.WindowTitle = "PESHERKINO FIX" } catch {}
 
 # Список адресов самих прокси-серверов. Добавляйте новые серверы сюда.
 $ProxyServers = @(
@@ -1204,7 +1204,7 @@ function Save-DiagnosticReport {
         $path = Join-Path $folder ("Pesherkino-Discord-" + [DateTime]::Now.ToString("yyyyMMdd-HHmmss-fff") + ".txt")
         $snapshot = Get-MenuSnapshot -SkipNetwork
         $lines = New-Object System.Collections.Generic.List[string]
-        $lines.Add("Pesherkino Discord | интерфейс 2.1")
+        $lines.Add("PESHERKINO FIX | интерфейс 2.1")
         $lines.Add("Дата: " + [DateTimeOffset]::Now.ToString("o"))
         $lines.Add("PowerShell: " + $PSVersionTable.PSVersion)
         $lines.Add("ОС: " + [Environment]::OSVersion.Version + "; x64: " + [Environment]::Is64BitOperatingSystem)
@@ -2266,7 +2266,7 @@ function Draw-MainMenu {
         }
     } catch {}
     Write-Host ("╭" + ("─" * ($w + 2)) + "╮") -ForegroundColor DarkGray
-    Write-TuiLine " PESHERKINO DISCORD" $script:Accent $w
+    Write-TuiLine " PESHERKINO FIX" $script:Accent $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     Write-TuiStatus "Прокси" $Snapshot.ProxyState $Snapshot.ProxyColor $w
     Write-TuiStatus "Discord" $Snapshot.DiscordState $Snapshot.DiscordColor $w
