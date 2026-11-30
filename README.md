@@ -16,6 +16,7 @@ iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesher
 - Поиск Discord в стандартных каталогах и через реестр Windows.
 - Автоматическое закрытие запущенного Discord перед установкой и Repair.
 - Установка и переустановка Discord Drover.
+- Починка Telegram Web одной кнопкой: обновление списка IP при необходимости, проверка TCP/TLS и запись рабочего IP в `hosts` с резервной копией.
 - Проверка актуального релиза и SHA-256, если digest опубликован GitHub.
 - Проверка реального HTTP CONNECT до Discord через proxy.
 - Проверка, что посторонние сайты через proxy заблокированы.
@@ -25,6 +26,13 @@ iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesher
 - Не используйте одновременно с Zapret.
 - Не используйте одновременно с VPN в TUN-режиме.
 - Скрипт не меняет системный proxy Windows.
+- Для изменения `hosts` Windows запросит подтверждение администратора.
+
+## Telegram Web
+
+В главном меню выберите **«Починить Telegram Web»** (клавиша **9**). Скрипт обновит список адресов, если локальный кэш отсутствует или старше 24 часов, проверит доступность IP и TLS для `web.telegram.org`, затем сохранит рабочий адрес в `hosts` и сбросит DNS-кэш. Для записи потребуется подтвердить запрос UAC. Исходный `hosts` сохраняется в `%LOCALAPPDATA%\Pesherkino\TelegramWebFix\backup\hosts.backup`.
+
+После завершения откройте **https://web.telegram.org/k/** или **https://web.telegram.org/a/**. Чтобы подобрать новый адрес, снова нажмите **9**.
 
 ## Благодарность Discord Drover
 
@@ -37,3 +45,13 @@ iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesher
 **[hdrover/discord-drover](https://github.com/hdrover/discord-drover)**
 
 `DiscordFix` не является заменой Discord Drover. Файлы Discord Drover загружаются из официальных релизов оригинального репозитория.
+
+## Благодарность Telegram Web Fix
+
+Подбор IP для Telegram Web и безопасное обновление отмеченного блока `hosts` реализованы с опорой на подход проекта **Telegram Web Fix**.
+
+Большое спасибо автору и участникам проекта за открытую реализацию и подробную документацию.
+
+Оригинальный проект:
+
+**[frdlss-prog/telegram-web-fix](https://github.com/frdlss-prog/telegram-web-fix)**

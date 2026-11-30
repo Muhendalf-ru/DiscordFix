@@ -1,5 +1,5 @@
 $Action = "Menu"
-$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret")
+$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix")
 
 if ($args.Count -gt 0) {
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -43,6 +43,10 @@ $DiscordDownloadUrl = "https://discord.com/api/downloads/distributions/app/insta
 
 $ReleaseApi = "https://api.github.com/repos/hdrover/discord-drover/releases/latest"
 $LocalDir   = Join-Path $env:LOCALAPPDATA "Pesherkino\DiscordDrover"
+$TelegramLocalDir = Join-Path $env:LOCALAPPDATA "Pesherkino\TelegramWebFix"
+$TelegramCandidatesFile = Join-Path $TelegramLocalDir "telegram-ip-candidates.txt"
+$TelegramIpFile = Join-Path $TelegramLocalDir "telegram-web-ip.cfg"
+$TelegramBackupDir = Join-Path $TelegramLocalDir "backup"
 $script:SessionEvents = New-Object System.Collections.Generic.List[string]
 $script:ProxySnapshot = $null
 $script:ProxyCandidates = @()
@@ -1659,6 +1663,7 @@ function Show-Help {
     Write-C "3. Проблемы со входом — «Проверить соединение», затем «Сохранить отчёт»." White
     Write-C "Вход выполняется в Discord: пароль и 2FA либо QR-код с телефона." Gray
     Write-C "Для Happ TUN и Zapret откройте «Совместимость с Happ / Zapret»." Yellow
+    Write-C "Telegram Web: пункт «Починить Telegram Web» подберёт IP и обновит hosts." White
     Write-C "Поддержка: @pesherkino_support" Cyan
 }
 
@@ -1671,6 +1676,301 @@ function Show-About {
     Write-C "Поддержка: https://t.me/pesherkino_support" White
     Write-C "Подключение Discord использует Discord Drover." Gray
     Write-C "Оригинальный проект: https://github.com/hdrover/discord-drover" Gray
+    Write-C "Telegram Web Fix: https://github.com/frdlss-prog/telegram-web-fix" Gray
+}
+
+function Test-TelegramIPv4 {
+    param([string]$Ip)
+    if ([string]::IsNullOrWhiteSpace($Ip) -or $Ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+    $parsed = $null
+    return [System.Net.IPAddress]::TryParse($Ip, [ref]$parsed) -and
+        $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+}
+
+function ConvertFrom-TelegramIPv4Number {
+    param([uint64]$Value)
+    return '{0}.{1}.{2}.{3}' -f [int](($Value -shr 24) -band 255), [int](($Value -shr 16) -band 255), [int](($Value -shr 8) -band 255), [int]($Value -band 255)
+}
+
+function Get-TelegramCidrSamples {
+    param([string]$Cidr)
+    if ($Cidr -notmatch '^(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})$') { return @() }
+    $parts = @($Matches[1].Split('.') | ForEach-Object { [int]$_ })
+    if (@($parts | Where-Object { $_ -gt 255 -or $_ -lt 0 }).Count -gt 0) { return @() }
+    $prefix = [int]$Matches[2]
+    if ($prefix -lt 8 -or $prefix -gt 32) { return @() }
+
+    [uint64]$address = ([uint64]$parts[0] * 16777216) + ([uint64]$parts[1] * 65536) + ([uint64]$parts[2] * 256) + [uint64]$parts[3]
+    $hostBits = 32 - $prefix
+    [uint64]$size = [Math]::Pow(2, $hostBits)
+    [uint64]$mask = [uint64]4294967295
+    if ($hostBits -gt 0) { $mask = ([uint64]([uint64]4294967295 -shl $hostBits)) -band [uint64]4294967295 }
+    [uint64]$network = $address -band $mask
+    [uint64]$last = $network + $size - 1
+    $offsets = New-Object 'System.Collections.Generic.HashSet[System.UInt64]'
+
+    if ($size -le 2) {
+        for ([uint64]$offset = 0; $offset -lt $size; $offset++) { [void]$offsets.Add($offset) }
+    }
+    else {
+        foreach ($fixedOffset in @(1,2,5,10,15,20,30,40,50,60,70,80,90,100,120,150,200,250,300,400,500,600,700,800,900,1000,1500,2000,2500,3000)) {
+            if ([uint64]$fixedOffset -lt ($size - 1)) { [void]$offsets.Add([uint64]$fixedOffset) }
+        }
+        $sampleCount = [Math]::Min(40, [int]($size - 2))
+        for ($sample = 0; $sample -lt $sampleCount; $sample++) {
+            [uint64]$offset = 1 + [Math]::Floor((($size - 2) * $sample) / [double]$sampleCount)
+            [void]$offsets.Add($offset)
+        }
+        [void]$offsets.Add([uint64]($size - 2))
+    }
+
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($offset in @($offsets | Sort-Object)) {
+        [uint64]$value = $network + [uint64]$offset
+        if ($value -ge $network -and $value -le $last) { $result.Add((ConvertFrom-TelegramIPv4Number $value)) }
+    }
+    return @($result)
+}
+
+function Add-TelegramCandidate {
+    param(
+        [System.Collections.Generic.List[string]]$List,
+        [System.Collections.Generic.HashSet[string]]$Seen,
+        [string]$Ip
+    )
+    $Ip = ([string]$Ip).Trim()
+    if ((Test-TelegramIPv4 $Ip) -and $Seen.Add($Ip)) { $List.Add($Ip) }
+}
+
+function Get-TelegramCandidates {
+    New-Item -ItemType Directory -Path $TelegramLocalDir -Force | Out-Null
+    $candidateList = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $cached = @()
+    $cacheFresh = $false
+
+    if (Test-Path -LiteralPath $TelegramCandidatesFile -PathType Leaf) {
+        try {
+            $cached = @(Get-Content -LiteralPath $TelegramCandidatesFile -ErrorAction Stop | Where-Object { Test-TelegramIPv4 ([string]$_) })
+            $cacheFresh = (@($cached).Count -gt 0) -and ((Get-Item -LiteralPath $TelegramCandidatesFile).LastWriteTimeUtc -gt [DateTime]::UtcNow.AddHours(-24))
+        } catch { $cached = @() }
+    }
+
+    $refreshed = $false
+    $source = "кэш IP"
+    if (-not $cacheFresh) {
+        Write-C "Обновляю список IP Telegram (кэш старше 24 часов или отсутствует)..." Gray
+        $oldTls = [Net.ServicePointManager]::SecurityProtocol
+        $cidrText = $null
+        $sourceUrls = @(
+            "https://core.telegram.org/resources/cidr.txt",
+            "https://raw.githubusercontent.com/fernvenue/telegram-cidr-list/master/CIDR.txt"
+        )
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $oldTls -bor [Net.SecurityProtocolType]::Tls12
+            foreach ($url in $sourceUrls) {
+                try {
+                    $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10 -Method Get -ErrorAction Stop
+                    $text = [string]$response.Content
+                    $rows = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$' })
+                    if ($rows.Count -gt 0) { $cidrText = $text; $source = $url; break }
+                } catch {}
+            }
+        }
+        finally { [Net.ServicePointManager]::SecurityProtocol = $oldTls }
+
+        if ($cidrText) {
+            $fresh = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($row in ($cidrText -split "`r?`n")) {
+                foreach ($ip in @(Get-TelegramCidrSamples ([string]$row.Trim()))) { [void]$fresh.Add([string]$ip) }
+            }
+            if ($fresh.Count -gt 0) {
+                $cached = @($fresh | Sort-Object)
+                $header = "# Refreshed from $source at $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')) UTC"
+                $cacheLines = @($header) + @($cached)
+                [IO.File]::WriteAllLines($TelegramCandidatesFile, [string[]]$cacheLines, [System.Text.UTF8Encoding]::new($false))
+                $refreshed = $true
+                Write-C ("Список обновлён: {0} кандидатов." -f $cached.Count) Green
+            }
+        }
+        if (-not $refreshed -and $cached.Count -gt 0) {
+            Write-C "Список не удалось обновить; использую сохранённый кэш." Yellow
+        }
+        elseif (-not $refreshed) {
+            Write-C "Список не удалось загрузить; проверю встроенные адреса Telegram." Yellow
+        }
+    }
+    elseif ($cacheFresh) {
+        Write-C ("Список IP актуален ({0} адресов, обновлён за последние 24 часа)." -f $cached.Count) Gray
+    }
+
+    $previousIp = $null
+    if (Test-Path -LiteralPath $TelegramIpFile -PathType Leaf) {
+        try { $previousIp = ([string](Get-Content -LiteralPath $TelegramIpFile -TotalCount 1)).Trim() } catch {}
+    }
+    Add-TelegramCandidate $candidateList $seen $previousIp
+
+    try {
+        foreach ($record in @(Resolve-DnsName -Name "web.telegram.org" -Type A -DnsOnly -ErrorAction Stop)) {
+            Add-TelegramCandidate $candidateList $seen ([string]$record.IPAddress)
+        }
+    } catch {}
+
+    foreach ($ip in @(
+        "149.154.167.220", "149.154.167.91", "149.154.167.51", "149.154.175.100",
+        "91.108.56.130", "149.154.167.99", "149.154.175.50", "149.154.175.209",
+        "149.154.170.96", "149.154.167.40", "149.154.167.50", "149.154.168.98",
+        "149.154.172.98", "91.108.56.100", "91.108.56.181", "185.76.151.43"
+    )) { Add-TelegramCandidate $candidateList $seen $ip }
+    foreach ($ip in $cached) { Add-TelegramCandidate $candidateList $seen ([string]$ip) }
+
+    return [pscustomobject]@{ Candidates = @($candidateList); Refreshed = $refreshed; Source = $source }
+}
+
+function Find-TelegramWebIp {
+    param([string[]]$Candidates)
+    if (-not $Candidates -or $Candidates.Count -eq 0) { return $null }
+    $parallel = [Math]::Min(24, $Candidates.Count)
+    $probeScript = @'
+param([string]$Ip, [int]$TcpTimeoutMs, [int]$TlsTimeoutMs)
+$client = $null
+$ssl = $null
+try {
+    $client = [System.Net.Sockets.TcpClient]::new()
+    $connect = $client.BeginConnect($Ip, 443, $null, $null)
+    if (-not $connect.AsyncWaitHandle.WaitOne($TcpTimeoutMs)) { return }
+    $client.EndConnect($connect)
+    if (-not $client.Connected) { return }
+    $ssl = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
+    $authenticate = $ssl.BeginAuthenticateAsClient('web.telegram.org', $null, $null)
+    if (-not $authenticate.AsyncWaitHandle.WaitOne($TlsTimeoutMs)) { return }
+    $ssl.EndAuthenticateAsClient($authenticate)
+    if ($ssl.IsAuthenticated) { $Ip }
+} catch {} finally {
+    try { if ($null -ne $ssl) { $ssl.Dispose() } } catch {}
+    try { if ($null -ne $client) { $client.Dispose() } } catch {}
+}
+'@
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $parallel)
+    $pool.Open()
+    $found = $null
+    try {
+        for ($offset = 0; $offset -lt $Candidates.Count -and -not $found; $offset += $parallel) {
+            $batchEnd = [Math]::Min($offset + $parallel, $Candidates.Count)
+            $running = New-Object System.Collections.ArrayList
+            for ($i = $offset; $i -lt $batchEnd; $i++) {
+                $worker = [PowerShell]::Create()
+                $worker.RunspacePool = $pool
+                $null = $worker.AddScript($probeScript).AddArgument([string]$Candidates[$i]).AddArgument(1200).AddArgument(3500)
+                $handle = $worker.BeginInvoke()
+                [void]$running.Add([pscustomobject]@{ Ip = [string]$Candidates[$i]; Worker = $worker; Handle = $handle })
+            }
+            while (@($running | Where-Object { -not $_.Handle.IsCompleted }).Count -gt 0) { Start-Sleep -Milliseconds 100 }
+            foreach ($entry in $running) {
+                try {
+                    $result = @($entry.Worker.EndInvoke($entry.Handle))
+                    if (-not $found -and $result.Count -gt 0 -and [string]$result[0] -eq $entry.Ip) { $found = $entry.Ip }
+                } catch {} finally { $entry.Worker.Dispose() }
+            }
+            if (-not $found) { Write-C ("Проверено {0} из {1} IP-адресов..." -f $batchEnd, $Candidates.Count) Gray }
+        }
+    }
+    finally { $pool.Close(); $pool.Dispose() }
+    return $found
+}
+
+function Apply-TelegramWebHosts {
+    param([string]$Ip)
+    $domains = @(
+        "web.telegram.org", "webk.telegram.org", "weba.telegram.org",
+        "telegram.me", "www.telegram.me", "t.me", "www.t.me",
+        "kws2.web.telegram.org", "kws2-1.web.telegram.org", "kws4.web.telegram.org", "kws4-1.web.telegram.org",
+        "zws2.web.telegram.org", "zws2-1.web.telegram.org", "zws4.web.telegram.org", "zws4-1.web.telegram.org",
+        "venus.web.telegram.org", "venus-1.web.telegram.org", "pluto.web.telegram.org", "aurora.web.telegram.org",
+        "vesta.web.telegram.org", "vesta-1.web.telegram.org", "flora.web.telegram.org"
+    )
+    $payload = @{ Ip = $Ip; Domains = $domains; BackupDir = $TelegramBackupDir } | ConvertTo-Json -Compress
+    $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+    $elevatedScript = @'
+$ErrorActionPreference = 'Stop'
+$payload = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__TELEGRAM_PAYLOAD__')))
+$hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $hostsPath = Join-Path $env:SystemRoot 'Sysnative\drivers\etc\hosts'
+}
+$marker = '# telegram-web-fix'
+$domainPattern = (@($payload.Domains | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
+$ourLine = '^\s*(?:\d{1,3}(?:\.\d{1,3}){3}|::1)\s+(?:' + $domainPattern + ')\s*$'
+if (-not (Test-Path -LiteralPath $hostsPath)) { [IO.File]::WriteAllText($hostsPath, '') }
+New-Item -ItemType Directory -Path ([string]$payload.BackupDir) -Force | Out-Null
+Copy-Item -LiteralPath $hostsPath -Destination (Join-Path ([string]$payload.BackupDir) 'hosts-last.backup') -Force
+if (-not (Test-Path -LiteralPath (Join-Path ([string]$payload.BackupDir) 'hosts.backup'))) {
+    Copy-Item -LiteralPath $hostsPath -Destination (Join-Path ([string]$payload.BackupDir) 'hosts.backup') -Force
+}
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+$bytes = [IO.File]::ReadAllBytes($hostsPath)
+if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { $encoding = [Text.UTF8Encoding]::new($true) }
+elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254) { $encoding = [Text.UnicodeEncoding]::new($false, $true) }
+elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255) { $encoding = [Text.UnicodeEncoding]::new($true, $true) }
+else {
+    try { $null = $encoding.GetString($bytes) }
+    catch { $encoding = [Text.Encoding]::Default }
+}
+$lines = New-Object System.Collections.Generic.List[string]
+if ($bytes.Length -gt 0) { foreach ($line in [IO.File]::ReadAllLines($hostsPath, $encoding)) { $lines.Add([string]$line) } }
+$kept = New-Object System.Collections.Generic.List[string]
+$inBlock = $false
+foreach ($line in $lines) {
+    if ($line.Trim() -eq $marker) { $inBlock = $true; continue }
+    if ($inBlock -and $line -match $ourLine) { continue }
+    $inBlock = $false
+    $kept.Add($line)
+}
+if ($kept.Count -gt 0 -and $kept[$kept.Count - 1] -ne '') { $kept.Add('') }
+$kept.Add($marker)
+foreach ($domain in $payload.Domains) { $kept.Add(([string]$payload.Ip) + ' ' + [string]$domain) }
+foreach ($domain in $payload.Domains) { $kept.Add('::1 ' + [string]$domain) }
+[IO.File]::WriteAllLines($hostsPath, $kept.ToArray(), $encoding)
+try { & (Join-Path $env:SystemRoot 'System32\ipconfig.exe') /flushdns | Out-Null } catch {}
+'@
+    $elevatedScript = $elevatedScript.Replace('__TELEGRAM_PAYLOAD__', $payloadBase64)
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
+    $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $process = Start-Process -FilePath $powerShellPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "Запись hosts завершилась с кодом $($process.ExitCode)." }
+}
+
+function Set-TelegramWebFix {
+    Show-Header
+    Write-C "Telegram Web · автоматическая настройка" Cyan
+    try {
+        $state = Get-TelegramCandidates
+        if (-not $state.Candidates -or $state.Candidates.Count -eq 0) { throw "Не удалось получить список адресов Telegram." }
+        Write-C "Ищу IP, где проходит TCP :443 и проверка TLS web.telegram.org..." Gray
+        $ip = Find-TelegramWebIp -Candidates $state.Candidates
+        if (-not $ip) { throw "Рабочий IP не найден. Файл hosts не изменён; попробуйте позже или подключитесь к другой сети." }
+        New-Item -ItemType Directory -Path $TelegramLocalDir -Force | Out-Null
+        [IO.File]::WriteAllText($TelegramIpFile, $ip + "`r`n", [System.Text.UTF8Encoding]::new($false))
+        Write-C ("Нашёл рабочий IP: " + $ip) Green
+        if (-not (Test-CompatibilityAdmin)) { Write-C "Windows запросит подтверждение администратора для записи hosts." Yellow }
+        Apply-TelegramWebHosts -Ip $ip
+        Write-C "[OK] Telegram Web Fix включён. Hosts сохранён с резервной копией." Green
+        Write-C "Как пользоваться:" Cyan
+        Write-C "1. Откройте https://web.telegram.org/k/ или https://web.telegram.org/a/." White
+        Write-C "2. Войдите по QR-коду или номеру телефона; для обновления страницы нажмите Ctrl+F5." White
+        Write-C "3. Чтобы обновить IP, снова выберите «Починить Telegram Web» в меню." Gray
+        Write-C ("Резервная копия исходного hosts: %LOCALAPPDATA%\Pesherkino\TelegramWebFix\backup\hosts.backup") Gray
+    }
+    catch {
+        $message = [string]$_.Exception.Message
+        if ($message -match '(?i)user.?canceled|cancelled|отмен') {
+            Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
+        }
+        else {
+            Write-C ("[Ошибка] " + $message) Red
+            Write-C "Если Windows не дала разрешение на запись hosts, повторите действие и подтвердите запрос UAC." Yellow
+        }
+    }
 }
 
 function Split-TuiText {
@@ -1712,6 +2012,7 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
         [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
         [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Исключения, резервные копии и откат"; Action = "Compatibility" },
+        [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Подобрать рабочий IP и обновить hosts"; Action = "TelegramFix" },
         [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit" }
     )
 }
@@ -1828,6 +2129,7 @@ function Invoke-MenuAction {
         "Compatibility" { Show-Compatibility }
         "Happ" { Set-HappCompatibility }
         "Zapret" { Set-ZapretCompatibility }
+        "TelegramFix" { Set-TelegramWebFix }
         "Uninstall" { Uninstall-PesherkinoDiscord }
     }
 }
@@ -1917,6 +2219,7 @@ try {
         "Compatibility" { Show-Compatibility }
         "Happ" { Set-HappCompatibility }
         "Zapret" { Set-ZapretCompatibility }
+        "TelegramFix" { Set-TelegramWebFix }
         default { Show-Menu }
     }
 }
