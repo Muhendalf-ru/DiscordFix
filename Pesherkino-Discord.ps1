@@ -1131,6 +1131,9 @@ function Get-MenuSnapshot {
             $primaryLabel = "Восстановить подключение"; $primaryHint = "После обновления Discord"; $primaryAction = "Repair"
         }
     }
+    $telegramWeb = Get-TelegramWebState
+    $telegramWebState = if ($telegramWeb.IsActive) { "Установлен · активен" } else { "Не установлен" }
+    $telegramWebColor = if ($telegramWeb.IsActive) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
     $network = $script:ProxySnapshot
     if (-not $SkipNetwork) { $network = Get-ProxySnapshot -Refresh:$RefreshNetwork }
     return [pscustomobject]@{
@@ -1138,6 +1141,8 @@ function Get-MenuSnapshot {
         ProxyColor = if ($network) { $network.Color } else { [ConsoleColor]::Gray }
         DiscordState = if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" }
         DiscordColor = if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
+        TelegramWebState = $telegramWebState
+        TelegramWebColor = $telegramWebColor
         DroverState = $droverState; DroverColor = $droverColor
         PrimaryLabel = $primaryLabel; PrimaryHint = $primaryHint; PrimaryAction = $primaryAction
         Directories = $dirs
@@ -2202,6 +2207,11 @@ function Get-MenuItems {
     )
 }
 
+function Write-TuiSeparator {
+    param([int]$Width = 64)
+    Write-Host ("├" + ("─" * ($Width + 2)) + "┤") -ForegroundColor DarkGray
+}
+
 function Write-TuiOption {
     param([object]$Item, [bool]$Selected, [int]$Width = 64)
     $marker = if ($Selected) { "›" } else { " " }
@@ -2260,10 +2270,12 @@ function Draw-MainMenu {
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     Write-TuiStatus "Прокси" $Snapshot.ProxyState $Snapshot.ProxyColor $w
     Write-TuiStatus "Discord" $Snapshot.DiscordState $Snapshot.DiscordColor $w
+    Write-TuiStatus "Telegram Web Fix" $Snapshot.TelegramWebState $Snapshot.TelegramWebColor $w
     Write-TuiStatus "Подключение" $Snapshot.DroverState $Snapshot.DroverColor $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     $rows = @()
     for ($i = 0; $i -lt $items.Count; $i++) {
+        if ($items[$i].Key -in @("5","7","9","0")) { Write-TuiSeparator $w }
         $top = $null
         try { $top = [Console]::CursorTop } catch {}
         $rows += $top
@@ -2326,9 +2338,10 @@ function Show-FallbackMenu {
         Show-Header
         $snapshot = Get-MenuSnapshot
         Write-C ("Прокси: " + $snapshot.ProxyState) $snapshot.ProxyColor
-        Write-C ("Discord: " + $snapshot.DiscordState + "; подключение: " + $snapshot.DroverState) White
+        Write-C ("Discord: " + $snapshot.DiscordState + "; Telegram Web Fix: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState) White
         $items = @(Get-MenuItems $snapshot)
         foreach ($item in $items) {
+            if ($item.Key -in @("5","7","9","0")) { Write-C ("─" * (Get-TuiWidth)) DarkGray }
             $displayKey = if ($item.FallbackKey) { $item.FallbackKey } else { $item.Key }
             Write-C ($displayKey + ". " + $item.Label) White
         }
