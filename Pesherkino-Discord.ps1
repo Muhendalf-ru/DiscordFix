@@ -50,6 +50,7 @@ $TelegramBackupDir = Join-Path $TelegramLocalDir "backup"
 $script:SessionEvents = New-Object System.Collections.Generic.List[string]
 $script:ProxySnapshot = $null
 $script:ProxyCandidates = @()
+$script:ManualProxyHost = $null
 $script:LastDiagnostic = @()
 $script:UseAnsi = $false
 $script:MenuLayout = $null
@@ -1074,7 +1075,9 @@ function Get-ProxySnapshot {
             Detail = $detail
         }
     }
-    $selected = $candidates | Where-Object { $_.Success } | Sort-Object LatencyMs | Select-Object -First 1
+    $selected = $null
+    if ($script:ManualProxyHost) { $selected = $candidates | Where-Object { $_.Success -and $_.Host -eq $script:ManualProxyHost } | Select-Object -First 1 }
+    if (-not $selected) { $script:ManualProxyHost = $null; $selected = $candidates | Where-Object { $_.Success } | Sort-Object LatencyMs | Select-Object -First 1 }
     $first = $candidates | Select-Object -First 1
     if ($selected) {
         $script:ProxyHost = $selected.Host
@@ -1144,7 +1147,7 @@ function Select-ProxyServer {
     $index=0
     if([int]::TryParse($choice,[ref]$index) -and $index -ge 1 -and $index -le $available.Count){
         $selected=$available[$index-1]
-        $script:ProxyHost=$selected.Host;$script:ProxyUri=$selected.Uri
+        $script:ProxyHost=$selected.Host;$script:ProxyUri=$selected.Uri;$script:ManualProxyHost=$selected.Host
         $script:ProxySnapshot.SelectedHost=$selected.Host
         $script:ProxySnapshot.SelectedLatencyMs=$selected.LatencyMs
         $script:ProxySnapshot.State="Работает · $($selected.Host) · $($selected.LatencyMs) мс"
