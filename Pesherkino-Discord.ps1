@@ -1127,7 +1127,11 @@ function Get-SystemSummary {
     $internetLabel = if ($networkOk) { "доступен" } else { "нет" }
     $dnsLabel = if ($dnsOk) { "OK" } else { "ошибка" }
     $netState = "Интернет: $internetLabel · DNS: $dnsLabel"
-    return [pscustomobject]@{Windows=$winState;WindowsColor=if($isAdmin){[ConsoleColor]::Green}else{[ConsoleColor]::Yellow};Network=$netState;NetworkColor=if($networkOk -and $dnsOk){[ConsoleColor]::Green}else{[ConsoleColor]::Red}}
+    $windowsColor = [ConsoleColor]::Yellow
+    if ($isAdmin) { $windowsColor = [ConsoleColor]::Green }
+    $networkColor = [ConsoleColor]::Red
+    if ($networkOk -and $dnsOk) { $networkColor = [ConsoleColor]::Green }
+    return [pscustomobject]@{ Windows=$winState; WindowsColor=$windowsColor; Network=$netState; NetworkColor=$networkColor }
 }
 
 function Select-ProxyServer {
