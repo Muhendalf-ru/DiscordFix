@@ -1119,11 +1119,14 @@ function Get-SystemSummary {
     try { $windows = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption } catch {
         try { $windows = [Environment]::OSVersion.Version.ToString() } catch {}
     }
-    $winState = "$windows · " + (if($isAdmin){"Администратор"}else{"обычный запуск"})
+    $adminLabel = if ($isAdmin) { "Администратор" } else { "обычный запуск" }
+    $winState = "$windows · $adminLabel"
     $networkOk=$false; $dnsOk=$false
     try { $networkOk=Test-NetConnection -ComputerName "1.1.1.1" -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue } catch {}
     try { $dnsOk=([System.Net.Dns]::GetHostAddresses("discord.com").Count -gt 0) } catch {}
-    $netState = "Интернет: " + (if($networkOk){"доступен"}else{"нет"}) + " · DNS: " + (if($dnsOk){"OK"}else{"ошибка"})
+    $internetLabel = if ($networkOk) { "доступен" } else { "нет" }
+    $dnsLabel = if ($dnsOk) { "OK" } else { "ошибка" }
+    $netState = "Интернет: $internetLabel · DNS: $dnsLabel"
     return [pscustomobject]@{Windows=$winState;WindowsColor=if($isAdmin){[ConsoleColor]::Green}else{[ConsoleColor]::Yellow};Network=$netState;NetworkColor=if($networkOk -and $dnsOk){[ConsoleColor]::Green}else{[ConsoleColor]::Red}}
 }
 
@@ -1134,7 +1137,8 @@ function Select-ProxyServer {
     foreach($candidate in $script:ProxyCandidates) {
         $color=if($candidate.Success){[ConsoleColor]::Green}else{[ConsoleColor]::Red}
         $mark=if($candidate.Host -eq $script:ProxyHost){" ← выбран"}else{""}
-        Write-C ("{0} · {1} · {2} мс{3}" -f $candidate.Host,(if($candidate.Success){"доступен"}else{"ошибка"}),$candidate.LatencyMs,$mark) $color
+        $availabilityLabel = if ($candidate.Success) { "доступен" } else { "ошибка" }
+        Write-C ("{0} · {1} · {2} мс{3}" -f $candidate.Host,$availabilityLabel,$candidate.LatencyMs,$mark) $color
         if(-not $candidate.Success){Write-C ("  "+$candidate.Detail) DarkGray}
     }
     $available=@($script:ProxyCandidates|Where-Object {$_.Success})
