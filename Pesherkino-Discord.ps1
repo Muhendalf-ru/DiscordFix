@@ -1,5 +1,5 @@
 $Action = "Menu"
-$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix")
+$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable")
 
 if ($args.Count -gt 0) {
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -1663,7 +1663,7 @@ function Show-Help {
     Write-C "3. Проблемы со входом — «Проверить соединение», затем «Сохранить отчёт»." White
     Write-C "Вход выполняется в Discord: пароль и 2FA либо QR-код с телефона." Gray
     Write-C "Для Happ TUN и Zapret откройте «Совместимость с Happ / Zapret»." Yellow
-    Write-C "Telegram Web: пункт «Починить Telegram Web» подберёт IP и обновит hosts." White
+    Write-C "Telegram Web: 9 включает фикс, T/10 показывает статус, D/11 отключает его." White
     Write-C "Поддержка: @pesherkino_support" Cyan
 }
 
@@ -1685,6 +1685,78 @@ function Test-TelegramIPv4 {
     $parsed = $null
     return [System.Net.IPAddress]::TryParse($Ip, [ref]$parsed) -and
         $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+}
+
+function Get-TelegramManagedDomains {
+    return @(
+        "web.telegram.org", "webk.telegram.org", "weba.telegram.org",
+        "telegram.me", "www.telegram.me", "t.me", "www.t.me",
+        "kws2.web.telegram.org", "kws2-1.web.telegram.org", "kws4.web.telegram.org", "kws4-1.web.telegram.org",
+        "zws2.web.telegram.org", "zws2-1.web.telegram.org", "zws4.web.telegram.org", "zws4-1.web.telegram.org",
+        "venus.web.telegram.org", "venus-1.web.telegram.org", "pluto.web.telegram.org", "aurora.web.telegram.org",
+        "vesta.web.telegram.org", "vesta-1.web.telegram.org", "flora.web.telegram.org"
+    )
+}
+
+function Get-TelegramHostsPath {
+    $path = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $path = Join-Path $env:SystemRoot 'Sysnative\drivers\etc\hosts'
+    }
+    return $path
+}
+
+function Get-TelegramWebState {
+    $hostsPath = Get-TelegramHostsPath
+    $domainPattern = (@(Get-TelegramManagedDomains | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
+    $mappingPattern = '^\s*(?<ip>\d{1,3}(?:\.\d{1,3}){3}|::1)\s+(?<domain>' + $domainPattern + ')\s*$'
+    $mappedIps = New-Object System.Collections.Generic.List[string]
+    $hasMarker = $false
+    $inBlock = $false
+
+    if (Test-Path -LiteralPath $hostsPath -PathType Leaf) {
+        try {
+            foreach ($line in [IO.File]::ReadAllLines($hostsPath)) {
+                if ($line.Trim() -ieq '# telegram-web-fix') {
+                    $hasMarker = $true
+                    $inBlock = $true
+                    continue
+                }
+                if ($inBlock -and $line -match $mappingPattern) {
+                    $mappedIp = [string]$Matches.ip
+                    $mappedDomain = [string]$Matches.domain
+                    if ($mappedDomain -ieq 'web.telegram.org' -and (Test-TelegramIPv4 $mappedIp) -and -not $mappedIps.Contains($mappedIp)) {
+                        $mappedIps.Add($mappedIp)
+                    }
+                    continue
+                }
+                $inBlock = $false
+            }
+        } catch {}
+    }
+
+    $configuredIp = $null
+    if (Test-Path -LiteralPath $TelegramIpFile -PathType Leaf) {
+        try {
+            $candidate = ([string](Get-Content -LiteralPath $TelegramIpFile -TotalCount 1 -ErrorAction Stop)).Trim()
+            if (Test-TelegramIPv4 $candidate) { $configuredIp = $candidate }
+        } catch {}
+    }
+
+    $backupPath = Join-Path $TelegramBackupDir 'hosts.backup'
+    $lastBackupPath = Join-Path $TelegramBackupDir 'hosts-last.backup'
+    return [pscustomobject]@{
+        HostsPath = $hostsPath
+        HasMarker = $hasMarker
+        IsActive = ($hasMarker -and $mappedIps.Count -gt 0)
+        MappedIps = @($mappedIps)
+        ConfiguredIp = $configuredIp
+        CheckIp = if ($mappedIps.Count -gt 0) { $mappedIps[0] } else { $configuredIp }
+        BackupPath = $backupPath
+        HasBackup = (Test-Path -LiteralPath $backupPath -PathType Leaf)
+        LastBackupPath = $lastBackupPath
+        HasLastBackup = (Test-Path -LiteralPath $lastBackupPath -PathType Leaf)
+    }
 }
 
 function ConvertFrom-TelegramIPv4Number {
@@ -1881,14 +1953,7 @@ try {
 
 function Apply-TelegramWebHosts {
     param([string]$Ip)
-    $domains = @(
-        "web.telegram.org", "webk.telegram.org", "weba.telegram.org",
-        "telegram.me", "www.telegram.me", "t.me", "www.t.me",
-        "kws2.web.telegram.org", "kws2-1.web.telegram.org", "kws4.web.telegram.org", "kws4-1.web.telegram.org",
-        "zws2.web.telegram.org", "zws2-1.web.telegram.org", "zws4.web.telegram.org", "zws4-1.web.telegram.org",
-        "venus.web.telegram.org", "venus-1.web.telegram.org", "pluto.web.telegram.org", "aurora.web.telegram.org",
-        "vesta.web.telegram.org", "vesta-1.web.telegram.org", "flora.web.telegram.org"
-    )
+    $domains = @(Get-TelegramManagedDomains)
     $payload = @{ Ip = $Ip; Domains = $domains; BackupDir = $TelegramBackupDir } | ConvertTo-Json -Compress
     $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
     $elevatedScript = @'
@@ -1938,6 +2003,124 @@ try { & (Join-Path $env:SystemRoot 'System32\ipconfig.exe') /flushdns | Out-Null
     $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $process = Start-Process -FilePath $powerShellPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "Запись hosts завершилась с кодом $($process.ExitCode)." }
+}
+
+function Remove-TelegramWebHosts {
+    $domains = @(Get-TelegramManagedDomains)
+    $payload = @{ Domains = $domains; BackupDir = $TelegramBackupDir } | ConvertTo-Json -Compress
+    $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+    $elevatedScript = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $payload = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__TELEGRAM_PAYLOAD__')))
+    $hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $hostsPath = Join-Path $env:SystemRoot 'Sysnative\drivers\etc\hosts'
+    }
+    if (-not (Test-Path -LiteralPath $hostsPath -PathType Leaf)) { throw 'Файл hosts не найден.' }
+
+    $marker = '# telegram-web-fix'
+    $domainPattern = (@($payload.Domains | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
+    $managedLine = '^\s*(?:\d{1,3}(?:\.\d{1,3}){3}|::1)\s+(?:' + $domainPattern + ')\s*$'
+    $bytes = [IO.File]::ReadAllBytes($hostsPath)
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { $encoding = [Text.UTF8Encoding]::new($true) }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254) { $encoding = [Text.UnicodeEncoding]::new($false, $true) }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255) { $encoding = [Text.UnicodeEncoding]::new($true, $true) }
+    else {
+        try { $null = $encoding.GetString($bytes) }
+        catch { $encoding = [Text.Encoding]::Default }
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($bytes.Length -gt 0) { foreach ($line in [IO.File]::ReadAllLines($hostsPath, $encoding)) { $lines.Add([string]$line) } }
+    $kept = New-Object System.Collections.Generic.List[string]
+    $inBlock = $false
+    $removed = 0
+    foreach ($line in $lines) {
+        if ($line.Trim() -ieq $marker) { $inBlock = $true; $removed++; continue }
+        if ($inBlock -and $line -match $managedLine) { $removed++; continue }
+        $inBlock = $false
+        $kept.Add($line)
+    }
+
+    if ($removed -gt 0) {
+        New-Item -ItemType Directory -Path ([string]$payload.BackupDir) -Force | Out-Null
+        Copy-Item -LiteralPath $hostsPath -Destination (Join-Path ([string]$payload.BackupDir) 'hosts-last.backup') -Force
+        [IO.File]::WriteAllLines($hostsPath, $kept.ToArray(), $encoding)
+        try { & (Join-Path $env:SystemRoot 'System32\ipconfig.exe') /flushdns | Out-Null } catch {}
+    }
+    exit 0
+}
+catch { exit 1 }
+'@
+    $elevatedScript = $elevatedScript.Replace('__TELEGRAM_PAYLOAD__', $payloadBase64)
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
+    $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $process = Start-Process -FilePath $powerShellPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "Отключение Telegram Web Fix завершилось с кодом $($process.ExitCode)." }
+}
+
+function Show-TelegramWebStatus {
+    Show-Header
+    Write-C "Telegram Web · состояние фикса" Cyan
+    try {
+        $state = Get-TelegramWebState
+        if ($state.IsActive) {
+            Write-C ("Статус: активен · hosts направляет web.telegram.org на " + ($state.MappedIps -join ', ')) Green
+        }
+        elseif ($state.HasMarker) {
+            Write-C "Статус: блок фикса найден, но запись web.telegram.org отсутствует или повреждена." Yellow
+        }
+        else {
+            Write-C "Статус: отключён · помеченный блок в hosts не найден." Gray
+        }
+
+        if ($state.ConfiguredIp) { Write-C ("Последний сохранённый IP: " + $state.ConfiguredIp) Gray }
+        if ($state.CheckIp) {
+            $checkSource = if ($state.MappedIps.Count -gt 0) { "из hosts" } else { "из локального файла настроек" }
+            Write-C ("Проверяю TCP :443 и TLS для " + $state.CheckIp + " (" + $checkSource + ")...") Gray
+            $verifiedIp = Find-TelegramWebIp -Candidates @([string]$state.CheckIp)
+            if ($verifiedIp) { Write-C "Проверка пройдена: TCP :443 и TLS доступны." Green }
+            else { Write-C "Проверка не пройдена: IP сейчас не отвечает на TCP :443 или TLS." Red }
+        }
+        else { Write-C "Проверка IP пропущена: адрес фикса ещё не сохранён." Gray }
+
+        if ($state.HasBackup) { Write-C ("Исходная резервная копия hosts: " + $state.BackupPath) Gray }
+        else { Write-C ("Исходная резервная копия пока не создана: " + $state.BackupPath) Gray }
+        if ($state.HasLastBackup) { Write-C ("Копия hosts перед последним изменением: " + $state.LastBackupPath) Gray }
+    }
+    catch { Show-ActionError $_.Exception.Message "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
+}
+
+function Disable-TelegramWebFix {
+    Show-Header
+    Write-C "Telegram Web · отключение фикса" Cyan
+    try {
+        $state = Get-TelegramWebState
+        if (-not $state.HasMarker) {
+            Write-C "Помеченный блок не найден; файл hosts не изменён." Gray
+            if ($state.HasBackup) { Write-C ("Резервная копия hosts: " + $state.BackupPath) Gray }
+            else { Write-C ("Резервная копия не найдена: " + $state.BackupPath) Gray }
+            return
+        }
+
+        Write-C "Удаляю только записи внутри блока # telegram-web-fix. Остальные строки hosts сохранятся." Gray
+        if (-not (Test-CompatibilityAdmin)) { Write-C "Windows запросит подтверждение администратора для изменения hosts." Yellow }
+        Remove-TelegramWebHosts
+        $after = Get-TelegramWebState
+        if ($after.HasMarker) { throw "Помеченный блок остался в hosts. Проверьте права доступа к файлу: $($after.HostsPath)" }
+        Write-C "[OK] Telegram Web Fix отключён, DNS-кэш сброшен." Green
+        Write-C ("Исходная резервная копия hosts: " + $after.BackupPath) Gray
+        Write-C ("Копия hosts перед отключением: " + $after.LastBackupPath) Gray
+    }
+    catch {
+        $message = [string]$_.Exception.Message
+        if ($message -match '(?i)user.?canceled|cancelled|отмен') {
+            Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
+        }
+        else { Show-ActionError $message "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
+    }
 }
 
 function Set-TelegramWebFix {
@@ -2013,6 +2196,8 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
         [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Исключения, резервные копии и откат"; Action = "Compatibility" },
         [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Подобрать рабочий IP и обновить hosts"; Action = "TelegramFix" },
+        [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Статус Telegram Web"; Hint = "Проверить запись hosts и доступность IP"; Action = "TelegramStatus" },
+        [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только свой блок из hosts"; Action = "TelegramDisable" },
         [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit" }
     )
 }
@@ -2085,7 +2270,7 @@ function Draw-MainMenu {
         Write-TuiOption $items[$i] ($i -eq $Selected) $w
     }
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
-    Write-TuiLine " ↑ ↓ / W S · Enter · Esc · R обновить · выбор цифрой" DarkGray $w
+    Write-TuiLine " ↑ ↓ / W S · Enter · Esc · R обновить · выбор цифрой, T или D" DarkGray $w
     Write-PromoBlock -Framed -Width $w
     Write-Host ("╰" + ("─" * ($w + 2)) + "╯") -ForegroundColor DarkGray
     $end = $null
@@ -2130,6 +2315,8 @@ function Invoke-MenuAction {
         "Happ" { Set-HappCompatibility }
         "Zapret" { Set-ZapretCompatibility }
         "TelegramFix" { Set-TelegramWebFix }
+        "TelegramStatus" { Show-TelegramWebStatus }
+        "TelegramDisable" { Disable-TelegramWebFix }
         "Uninstall" { Uninstall-PesherkinoDiscord }
     }
 }
@@ -2141,14 +2328,17 @@ function Show-FallbackMenu {
         Write-C ("Прокси: " + $snapshot.ProxyState) $snapshot.ProxyColor
         Write-C ("Discord: " + $snapshot.DiscordState + "; подключение: " + $snapshot.DroverState) White
         $items = @(Get-MenuItems $snapshot)
-        foreach ($item in $items) { Write-C ($item.Key + ". " + $item.Label) White }
+        foreach ($item in $items) {
+            $displayKey = if ($item.FallbackKey) { $item.FallbackKey } else { $item.Key }
+            Write-C ($displayKey + ". " + $item.Label) White
+        }
         Write-C "R. Обновить состояние" Gray
         Write-PromoBlock
         $choice = Read-Host "Выберите действие"
         # Read-Host returns an empty value at EOF when stdin is redirected.
         if ($null -eq $choice -or ([Console]::IsInputRedirected -and [string]::IsNullOrEmpty($choice))) { return }
         if ($choice -ieq "r") { $null = Get-MenuSnapshot -RefreshNetwork; continue }
-        $item = $items | Where-Object Key -eq $choice | Select-Object -First 1
+        $item = $items | Where-Object { $_.Key -eq $choice -or $_.FallbackKey -eq $choice } | Select-Object -First 1
         if (-not $item) { continue }
         if ($item.Action -eq "Exit") { return }
         try { Invoke-MenuAction $item.Action } catch { Show-ActionError $_.Exception.Message }
@@ -2160,7 +2350,7 @@ function Show-Menu {
     $selected = 0
     try {
         $null = [Console]::KeyAvailable
-        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 24) { throw "Use text menu" }
+        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 29) { throw "Use text menu" }
     }
     catch { Show-FallbackMenu; return }
     $cursorVisible = $true
@@ -2185,7 +2375,7 @@ function Show-Menu {
                 "Enter" { $execute = $true }
                 default {
                     for ($i = 0; $i -lt $items.Count; $i++) {
-                        if ([string]$key.KeyChar -eq $items[$i].Key) { $selected = $i; $execute = $true; break }
+                        if (([string]$key.Key -ieq $items[$i].Key) -or ([string]$key.KeyChar -ieq $items[$i].Key)) { $selected = $i; $execute = $true; break }
                     }
                 }
             }
@@ -2220,6 +2410,8 @@ try {
         "Happ" { Set-HappCompatibility }
         "Zapret" { Set-ZapretCompatibility }
         "TelegramFix" { Set-TelegramWebFix }
+        "TelegramStatus" { Show-TelegramWebStatus }
+        "TelegramDisable" { Disable-TelegramWebFix }
         default { Show-Menu }
     }
 }
