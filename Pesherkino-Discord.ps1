@@ -882,7 +882,8 @@ function Deploy-Drover {
 
     $steps = if ($combined) { 7 } else { 4 }
     $offset = if ($combined) { 3 } else { 0 }
-    Write-InstallStage (1 + $offset) $steps "Проверка подключения"
+    Write-InstallStage (1 + $offset) $steps "Проверка подключения и DNS"
+    $null = Invoke-NetherusDnsRepair
     if (-not (Test-PesherkinoProxy)) {
         Write-Host ""
         Write-C "Поддержка: @pesherkino_support" Yellow
@@ -1110,6 +1111,195 @@ function Get-ProxySnapshot {
     }
     return $script:ProxySnapshot
 }
+# DNS auto-repair: only invoked during Install/Repair, not during menu rendering.
+function Test-NetherusDnsName {
+    param([Parameter(Mandatory=$true)][string]$Name, [string]$Server)
+
+    try {
+        $params = @{
+            Name = $Name
+            Type = "A"
+            DnsOnly = $true
+            QuickTimeout = $true
+            ErrorAction = "Stop"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Server)) { $params.Server = $Server }
+        $answers = @(Resolve-DnsName @params | Where-Object {
+            $_.Type -eq "A" -and -not [string]::IsNullOrWhiteSpace([string]$_.IPAddress)
+        })
+        return ($answers.Count -gt 0)
+    }
+    catch { return $false }
+}
+
+function Invoke-NetherusDnsRepair {
+    Write-C "[DNS] Проверяю DNS перед восстановлением Discord..." Cyan
+
+    $names = @("discord.com", "gateway.discord.gg")
+    $names += @($ProxyServers)
+    $names = @($names |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Select-Object -Unique)
+
+    $failed = @()
+    foreach ($name in $names) {
+        if (Test-NetherusDnsName -Name $name) {
+            Write-C ("[DNS OK] " + $name) Green
+        }
+        else {
+            Write-C ("[DNS !] Не разрешается: " + $name) Yellow
+            $failed += $name
+        }
+    }
+
+    if ($failed.Count -eq 0) {
+        Write-C "[DNS] Текущие DNS работают. Настройки не изменяю." Green
+        return $true
+    }
+
+    Write-C "[DNS] Проверяю альтернативные DNS-серверы..." Yellow
+    $dnsPools = @(
+        [pscustomobject]@{ Name = "Google"; Servers = @("8.8.8.8", "8.8.4.4") },
+        [pscustomobject]@{ Name = "Quad9"; Servers = @("9.9.9.9", "149.112.112.112") },
+        [pscustomobject]@{ Name = "Cloudflare"; Servers = @("1.1.1.1", "1.0.0.1") }
+    )
+
+    $workingPool = $null
+    foreach ($pool in $dnsPools) {
+        $poolWorks = $true
+        foreach ($name in $names) {
+            foreach ($server in $pool.Servers) {
+                if (-not (Test-NetherusDnsName -Name $name -Server $server)) {
+                    $poolWorks = $false
+                    break
+                }
+            }
+            if (-not $poolWorks) { break }
+        }
+        if ($poolWorks) {
+            $workingPool = $pool
+            Write-C ("[DNS OK] " + $pool.Name + " DNS: " + ($pool.Servers -join ", ")) Green
+            break
+        }
+        else {
+            Write-C ("[DNS !] " + $pool.Name + " не прошёл проверку всех адресов.") DarkGray
+        }
+    }
+
+    if (-not $workingPool) {
+        Write-C "[DNS] Не найден альтернативный DNS, который разрешает все проверяемые домены. Сетевые настройки не изменены." Red
+        return $false
+    }
+
+    # Select only an UP physical adapter with an IPv4 default route.
+    # VPN, Docker, WSL and other virtual adapters are intentionally excluded.
+    $selectedAdapter = $null
+    try {
+        $physicalAdapters = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Status -eq "Up" })
+        $defaultRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction Stop)
+        $routeCandidates = @()
+
+        foreach ($route in $defaultRoutes) {
+            $adapter = $physicalAdapters | Where-Object { $_.InterfaceIndex -eq $route.InterfaceIndex } | Select-Object -First 1
+            if (-not $adapter) { continue }
+            $ipInterface = Get-NetIPInterface -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            $interfaceMetric = if ($ipInterface) { [int]$ipInterface.InterfaceMetric } else { 0 }
+            $routeCandidates += [pscustomobject]@{
+                Adapter = $adapter
+                Metric = [int]$route.RouteMetric + $interfaceMetric
+            }
+        }
+        $selectedAdapter = $routeCandidates | Sort-Object Metric | Select-Object -First 1 -ExpandProperty Adapter
+    }
+    catch {
+        Write-C ("[DNS] Не удалось определить физический интерфейс с маршрутом в интернет: " + $_.Exception.Message) Yellow
+        return $false
+    }
+
+    if (-not $selectedAdapter) {
+        Write-C "[DNS] Не найден активный физический интерфейс с IPv4-маршрутом по умолчанию. Виртуальные интерфейсы не трогаю." Yellow
+        return $false
+    }
+
+    $interfaceIndex = [int]$selectedAdapter.InterfaceIndex
+    $interfaceAlias = [string]$selectedAdapter.Name
+    $originalServers = @()
+    try {
+        $dnsInfo = Get-DnsClientServerAddress -InterfaceIndex $interfaceIndex -AddressFamily IPv4 -ErrorAction Stop
+        $originalServers = @($dnsInfo.ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    }
+    catch {
+        Write-C ("[DNS] Не удалось прочитать исходные DNS интерфейса " + $interfaceAlias + ": " + $_.Exception.Message) Yellow
+        return $false
+    }
+
+    # Keep a first-run snapshot so the user's previous DNS settings are not lost.
+    $backupPath = Join-Path $env:LOCALAPPDATA "Pesherkino\DNSFix\dns-backup.json"
+    try {
+        if (-not (Test-Path -LiteralPath $backupPath)) {
+            $backupDir = Split-Path -Parent $backupPath
+            New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+            $backup = [pscustomobject]@{
+                SavedAt = [DateTime]::Now.ToString("o")
+                InterfaceAlias = $interfaceAlias
+                InterfaceIndex = $interfaceIndex
+                OriginalServers = @($originalServers)
+                WasAutomatic = ($originalServers.Count -eq 0)
+            }
+            $backup | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $backupPath -Encoding UTF8
+        }
+    }
+    catch {
+        Write-C ("[DNS] Не удалось сохранить резервную копию DNS: " + $_.Exception.Message) Yellow
+        return $false
+    }
+
+    Write-C ("[DNS] Переключаю DNS только на физическом интерфейсе " + $interfaceAlias + " (ifIndex " + $interfaceIndex + ").") Cyan
+    try {
+        Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses $workingPool.Servers -ErrorAction Stop
+        Clear-DnsClientCache
+
+        $postCheck = $true
+        foreach ($name in $names) {
+            if (-not (Test-NetherusDnsName -Name $name)) {
+                $postCheck = $false
+                Write-C ("[DNS !] После переключения всё ещё не разрешается: " + $name) Yellow
+            }
+        }
+
+        if ($postCheck) {
+            Write-C ("[DNS OK] DNS восстановлен: " + ($workingPool.Servers -join ", ")) Green
+            Write-C ("[DNS] Предыдущие настройки сохранены: " + $backupPath) Gray
+            Write-C "[DNS] Изменение DNS постоянное до ручного возврата настроек." Yellow
+            return $true
+        }
+
+        Write-C "[DNS] Контрольная проверка не прошла. Возвращаю исходные DNS настройки интерфейса." Yellow
+        if ($originalServers.Count -gt 0) {
+            Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses $originalServers -ErrorAction Stop
+        }
+        else {
+            Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ResetServerAddresses -ErrorAction Stop
+        }
+        Clear-DnsClientCache
+        return $false
+    }
+    catch {
+        Write-C ("[DNS] Не удалось изменить DNS. Возможно, нужны права администратора: " + $_.Exception.Message) Red
+        try {
+            if ($originalServers.Count -gt 0) {
+                Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses $originalServers -ErrorAction Stop
+            }
+            else {
+                Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ResetServerAddresses -ErrorAction Stop
+            }
+            Clear-DnsClientCache
+        }
+        catch {}
+        return $false
+    }
+}
+
 function Get-SystemSummary {
     $isAdmin = $false
     try {
