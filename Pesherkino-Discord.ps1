@@ -1135,9 +1135,11 @@ function Test-NetherusDnsName {
 function Invoke-NetherusDnsRepair {
     Write-C "[DNS] Проверяю DNS перед восстановлением Discord..." Cyan
 
-    $names = @("discord.com", "gateway.discord.gg", $script:ProxyHost) |
+    $names = @("discord.com", "gateway.discord.gg")
+    $names += @($ProxyServers)
+    $names = @($names |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        Select-Object -Unique
+        Select-Object -Unique)
 
     $failed = @()
     foreach ($name in $names) {
