@@ -630,7 +630,7 @@ function Get-DroverState {
     if ($hasIni) {
         try {
             $text = Get-Content -LiteralPath $ini -Raw -ErrorAction Stop
-            foreach ($knownProxy in $ProxyServers) {
+            foreach ($knownProxy in (@($ProxyServers) + @($ProxyFallbackIps))) {
                 if ($text -match [regex]::Escape($knownProxy)) {
                     if ($hasDll) { return "Pesherkino" }
                     return "PesherkinoPartial"
