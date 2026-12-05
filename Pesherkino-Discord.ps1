@@ -38,6 +38,12 @@ $ProxyServers = @(
     "theboy.netherus.com"
 )
 $ProxyPort = 5555
+# IP-адреса резервных прокси: используются, если все доменные endpoints недоступны.
+$ProxyFallbackIps = @(
+    "177.3.252.184",
+    "217.60.67.248",
+    "144.31.232.107"
+)
 $ProxyHost = $ProxyServers[0]
 $ProxyUri  = "http://" + $ProxyHost + ":" + $ProxyPort
 
@@ -1050,6 +1056,8 @@ function Get-ProxySnapshot {
         return $script:ProxySnapshot
     }
     $candidates = @()
+    # Сначала проверяются endpoints по доменам. IP-резерв проверяется только,
+    # если ни один доменный адрес не прошёл полный набор проверок.
     foreach ($candidateHost in $ProxyServers) {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $discord = Test-ProxyConnect -TargetHost "discord.com" -ProxyServer $candidateHost
@@ -1076,6 +1084,38 @@ function Get-ProxySnapshot {
             Blocked = $blocked
             LatencyMs = [int]$watch.ElapsedMilliseconds
             Detail = $detail
+        }
+    }
+
+    if (@($candidates | Where-Object { $_.Success }).Count -eq 0) {
+        Write-C "[Proxy] Доменные endpoints не прошли проверку. Перехожу на резервные IP:5555." Yellow
+        foreach ($candidateHost in $ProxyFallbackIps) {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $discord = Test-ProxyConnect -TargetHost "discord.com" -ProxyServer $candidateHost
+            $api = $null
+            $blocked = $null
+            if ($discord.Success) {
+                $api = Test-ProxyDiscordApi -ProxyServer $candidateHost
+                if ($api.Success) {
+                    $blocked = Test-ProxyConnect -TargetHost "example.com" -ProxyServer $candidateHost
+                }
+            }
+            $valid = ($discord.Success -and $api -and $api.Success -and $blocked -and $blocked.StatusCode -eq 403)
+            if (-not $discord.Success) { $detail = $discord.StatusLine }
+            elseif (-not $api -or -not $api.Success) { $detail = if ($api) { $api.StatusLine } else { "Discord API не проверен" } }
+            elseif (-not $blocked -or $blocked.StatusCode -ne 403) { $detail = "Фильтр example.com не подтвердил HTTP 403" }
+            else { $detail = "Все проверки пройдены (резервный IP)" }
+            $watch.Stop()
+            $candidates += [pscustomobject]@{
+                Host = $candidateHost
+                Uri = "http://" + $candidateHost + ":" + $ProxyPort
+                Success = [bool]$valid
+                Discord = $discord
+                Api = $api
+                Blocked = $blocked
+                LatencyMs = [int]$watch.ElapsedMilliseconds
+                Detail = $detail
+            }
         }
     }
     $selected = $null
