@@ -22,6 +22,14 @@ iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesher
 - Проверка реального HTTP CONNECT до Discord через proxy.
 - Проверка, что посторонние сайты через proxy заблокированы.
 
+## Серверный SOCKS5 для Droute
+
+Инструкция по установке и настройке 3proxy на Ubuntu/Debian:
+
+**[Установка 3proxy для Pesherkino Droute](docs/3proxy-droute.md)**
+
+Endpoint Droute использует SOCKS5 на порту `:4444`; Drover продолжает использовать HTTP proxy на порту `:5555`.
+
 ## Совместимость
 
 - Не используйте одновременно с Zapret.
