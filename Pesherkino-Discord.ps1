@@ -928,6 +928,7 @@ function Test-Socks5Connect {
         [int]$TargetPort = 443
     )
     $client = $null
+    $tlsStream = $null
     try {
         $client = New-Object System.Net.Sockets.TcpClient
         $async = $client.BeginConnect($ProxyServer,$DrouteProxyPort,$null,$null)
@@ -972,17 +973,33 @@ function Test-Socks5Connect {
         }
         $null = $stream.ReadByte(); $null = $stream.ReadByte()
 
+        if($ver -ne 5 -or $reply -ne 0) {
+            return [pscustomobject]@{
+                Success=$false; ReplyCode=[int]$reply; StatusCode=[int]$reply
+                TlsSuccess=$false; StatusLine=("SOCKS5 CONNECT reply={0}" -f $reply)
+            }
+        }
+
+        # Complete TLS using the requested hostname as SNI. This is required
+        # for servers that enforce the Discord allowlist at the TLS layer.
+        $tlsStream = New-Object System.Net.Security.SslStream($stream,$false)
+        $tlsStream.AuthenticateAsClient($TargetHost)
         return [pscustomobject]@{
-            Success = ($ver -eq 5 -and $reply -eq 0)
-            ReplyCode = [int]$reply
-            StatusCode = [int]$reply
-            StatusLine = ("SOCKS5 CONNECT reply={0}" -f $reply)
+            Success=$true; ReplyCode=0; StatusCode=200; TlsSuccess=$true
+            StatusLine=("SOCKS5 CONNECT + TLS SNI OK: {0}" -f $TargetHost)
         }
     }
     catch {
-        return [pscustomobject]@{ Success=$false; ReplyCode=-1; StatusCode=0; StatusLine=(Protect-ReportText $_.Exception.Message) }
+        return [pscustomobject]@{
+            Success=$false; ReplyCode=$(if($null -ne $reply){[int]$reply}else{-1})
+            StatusCode=0; TlsSuccess=$false
+            StatusLine=(Protect-ReportText $_.Exception.Message)
+        }
     }
-    finally { if($client){try{$client.Close()}catch{}} }
+    finally {
+        if($tlsStream){try{$tlsStream.Dispose()}catch{}}
+        if($client){try{$client.Close()}catch{}}
+    }
 }
 
 function Test-Socks5UdpAssociate {
@@ -1029,16 +1046,21 @@ function Get-DrouteProxySnapshot {
         $blocked = Test-Socks5Connect -ProxyServer $hostName -TargetHost "example.com" -TargetPort 443
         $udp = Test-Socks5UdpAssociate -ProxyServer $hostName
         $watch.Stop()
-        $valid = $discord.Success -and ($blocked.ReplyCode -eq 2) -and $udp
+        $blockedByAcl = ($blocked.ReplyCode -eq 2) -or ($blocked.ReplyCode -eq 0 -and -not $blocked.TlsSuccess)
+        $valid = $discord.Success -and $blockedByAcl -and $udp
         $detail = if(-not $discord.Success) { $discord.StatusLine }
-            elseif($blocked.ReplyCode -ne 2) { "Whitelist check failed: example.com SOCKS5 reply=$($blocked.ReplyCode)" }
+            elseif(-not $blockedByAcl) { "Whitelist check failed: example.com passed SOCKS5/TLS" }
             elseif(-not $udp) { "SOCKS5 UDP ASSOCIATE is unavailable (voice / screen share may fail)" }
-            else { "Discord TCP allowed; other domains denied; UDP ASSOCIATE negotiated (relay traffic not yet verified)" }
+            else { "Discord TCP + TLS SNI allowed; example.com denied; UDP ASSOCIATE negotiated (relay traffic not yet verified)" }
         $candidates += [pscustomobject]@{
             Host=$hostName; Uri=("socks5://{0}:{1}" -f $hostName,$DrouteProxyPort)
             Success=[bool]$valid; LatencyMs=[int]$watch.ElapsedMilliseconds
             Discord=$discord
-            Blocked=[pscustomobject]@{ Success=($blocked.ReplyCode -eq 2); StatusCode=$(if($blocked.ReplyCode -eq 2){403}else{$blocked.ReplyCode}); StatusLine=$blocked.StatusLine }
+            Blocked=[pscustomobject]@{
+                Success=[bool]$blockedByAcl
+                StatusCode=$(if($blockedByAcl){403}else{$blocked.ReplyCode})
+                StatusLine=$blocked.StatusLine
+            }
             UdpAvailable=[bool]$udp; Detail=$detail
         }
     }
