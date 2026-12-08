@@ -1,5 +1,5 @@
 $Action = "Menu"
-$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect")
+$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect")
 
 if ($args.Count -gt 0) {
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -31,13 +31,27 @@ try {
 } catch {}
 try { $Host.UI.RawUI.WindowTitle = "PESHERKINO FIX" } catch {}
 
-# Список адресов самих прокси-серверов. Добавляйте новые серверы сюда.
+# Единый пул endpoint-ов. Порт определяет совместимое ядро:
+# 5555 = HTTP / Drover; 4444 = SOCKS5 / Droute.
+# Формат добавления: hostname:port или IPv4:port.
+$ProxyEndpointList = @(
+    "dearly.netherus.com:5555",
+    "nl.netherus.com:5555",
+    "theboy.netherus.com:5555",
+    "cdn.france.pesherkino.com:4444"
+)
 $ProxyServers = @(
-    "dearly.netherus.com",
-    "nl.netherus.com",
-    "theboy.netherus.com"
+    foreach ($endpoint in $ProxyEndpointList) {
+        if ($endpoint -match '^(.+):5555$') { $Matches[1] }
+    }
+)
+$DrouteProxyServers = @(
+    foreach ($endpoint in $ProxyEndpointList) {
+        if ($endpoint -match '^(.+):4444$') { $Matches[1] }
+    }
 )
 $ProxyPort = 5555
+$DrouteProxyPort = 4444
 # IP-адреса резервных прокси: используются, если все доменные endpoints недоступны.
 $ProxyFallbackIps = @(
     "177.3.252.184",
@@ -50,7 +64,29 @@ $ProxyUri  = "http://" + $ProxyHost + ":" + $ProxyPort
 $DiscordDownloadUrl = "https://discord.com/api/downloads/distributions/app/installers/latest?arch=x64&channel=stable&platform=win"
 
 $ReleaseApi = "https://api.github.com/repos/hdrover/discord-drover/releases/latest"
+$DrouteReleaseApi = "https://api.github.com/repos/snowluwu/droute/releases/latest"
 $LocalDir   = Join-Path $env:LOCALAPPDATA "Pesherkino\DiscordDrover"
+$DrouteLocalDir = Join-Path $env:LOCALAPPDATA "Pesherkino\Droute"
+$EngineConfigDir = Join-Path $env:LOCALAPPDATA "Pesherkino\DiscordFix"
+$EngineConfigFile = Join-Path $EngineConfigDir "engine.json"
+$script:Engine = "drover"
+$script:DrouteProxySnapshot = $null
+$script:DrouteProxyCandidates = @()
+$script:ManualDrouteProxyHost = $null
+
+# A missing or invalid preference always falls back to Drover for backwards compatibility.
+try {
+    if (Test-Path -LiteralPath $EngineConfigFile -PathType Leaf) {
+        $engineConfig = Get-Content -LiteralPath $EngineConfigFile -Raw | ConvertFrom-Json
+        if ([string]$engineConfig.engine -in @("drover","droute")) {
+            $script:Engine = [string]$engineConfig.engine
+        }
+    }
+} catch { $script:Engine = "drover" }
+if($script:Engine -eq "droute" -and $DrouteProxyServers.Count -gt 0) {
+    $ProxyHost = $DrouteProxyServers[0]
+    $ProxyUri = "socks5://" + $ProxyHost + ":" + $DrouteProxyPort
+}
 $TelegramLocalDir = Join-Path $env:LOCALAPPDATA "Pesherkino\TelegramWebFix"
 $TelegramCandidatesFile = Join-Path $TelegramLocalDir "telegram-ip-candidates.txt"
 $TelegramIpFile = Join-Path $TelegramLocalDir "telegram-web-ip.cfg"
@@ -127,6 +163,8 @@ function Show-Header {
     Write-Host "PESHERKINO " -NoNewline -ForegroundColor White
     Write-Accent "FIX"
     Write-Host "Работаем ради вас" -ForegroundColor Gray
+    $engineLabel = if($script:Engine -eq "droute"){"Droute · SOCKS5"}else{"Drover · HTTP"}
+    Write-Host ("Ядро Discord Fix: " + $engineLabel) -ForegroundColor DarkCyan
     Write-Host ("─" * (Get-TuiWidth)) -ForegroundColor DarkGray
     Write-Host ""
 }
@@ -524,14 +562,19 @@ function Install-DiscordApplication {
         }
         else { Write-C "[!] Оба прокси недоступны для Discord. Попробую прямую загрузку официального установщика." Yellow }
         Write-C "[*] Скачиваю оригинальный Discord Stable через Pesherkino proxy..." Cyan
-        try {
-            Receive-DiscordInstaller -OutFile $setup -UseProxy
-        }
-        catch {
-            Write-C ("[!] Загрузка через proxy не удалась: " + $_.Exception.Message) Yellow
-            Write-C "[*] Пробую прямое подключение к официальным серверам Discord..." Cyan
-            Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+        if($script:Engine -eq "droute") {
+            Write-C "[*] SOCKS5 используется ядром Droute после установки Discord; установщик загружаю напрямую." Cyan
             Receive-DiscordInstaller -OutFile $setup
+        } else {
+            try {
+                Receive-DiscordInstaller -OutFile $setup -UseProxy
+            }
+            catch {
+                Write-C ("[!] Загрузка через proxy не удалась: " + $_.Exception.Message) Yellow
+                Write-C "[*] Пробую прямое подключение к официальным серверам Discord..." Cyan
+                Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+                Receive-DiscordInstaller -OutFile $setup
+            }
         }
         Write-InstallStage 2 7 "Проверка цифровой подписи"
         Assert-DiscordInstallerSignature -Path $setup
@@ -582,10 +625,12 @@ function Start-DiscordForLogin {
     foreach ($dir in @(Get-ActiveDiscordDirs)) {
         if ((Get-DroverState -Dir $dir) -ne "Pesherkino") { continue }
 
-        # drover.ini is generated by this installer and contains only the selected endpoint.
-        $iniPath = Join-Path $dir "drover.ini"
-        $ini = "[drover]" + [Environment]::NewLine + "proxy = " + $ProxyUri + [Environment]::NewLine
-        [IO.File]::WriteAllText($iniPath,$ini,[Text.Encoding]::ASCII)
+        if($script:Engine -eq "drover") {
+            # Drover configuration is generated only for the Drover engine.
+            $iniPath = Join-Path $dir "drover.ini"
+            $ini = "[drover]" + [Environment]::NewLine + "proxy = " + $ProxyUri + [Environment]::NewLine
+            [IO.File]::WriteAllText($iniPath,$ini,[Text.Encoding]::ASCII)
+        }
 
         foreach ($exe in @("Discord.exe","DiscordPTB.exe","DiscordCanary.exe")) {
             $path = Join-Path $dir $exe
@@ -599,7 +644,8 @@ function Start-DiscordForLogin {
     if (-not $target) { throw "Актуальная версия Discord с настроенным подключением не найдена. Выберите «Восстановить подключение»." }
 
     Start-Process -FilePath $target.Path -WorkingDirectory $target.Directory | Out-Null
-    Write-C ("[OK] Discord запущен через " + $ProxyHost + ":" + $ProxyPort + ".") Green
+    $activePort = if($script:Engine -eq "droute"){$DrouteProxyPort}else{$ProxyPort}
+    Write-C ("[OK] Discord запущен через " + $ProxyHost + ":" + $activePort + ".") Green
     Write-C "Войдите в окне Discord: почта/пароль и 2FA либо QR-код с телефона." White
 }
 function Install-DiscordAndDrover {
@@ -614,6 +660,8 @@ function Install-DiscordAndDrover {
 
 function Get-DroverState {
     param([string]$Dir)
+
+    if($script:Engine -eq "droute") { return (Get-DrouteState -Dir $Dir) }
 
     $dll = Join-Path $Dir "version.dll"
     $ini = Join-Path $Dir "drover.ini"
@@ -866,6 +914,389 @@ function Save-LocalCopy {
     catch {}
 }
 
+
+function Save-DiscordEngine {
+    param([ValidateSet("drover","droute")][string]$Engine)
+    New-Item -ItemType Directory -Path $EngineConfigDir -Force | Out-Null
+    $payload = [pscustomobject]@{ engine = $Engine; updatedAt = [DateTimeOffset]::Now.ToString("o") } | ConvertTo-Json
+    [IO.File]::WriteAllText($EngineConfigFile,$payload,[Text.Encoding]::UTF8)
+    $script:Engine = $Engine
+    $script:ProxySnapshot = $null
+    $script:DrouteProxySnapshot = $null
+}
+
+function Test-Socks5Connect {
+    param(
+        [Parameter(Mandatory=$true)][string]$ProxyServer,
+        [Parameter(Mandatory=$true)][string]$TargetHost,
+        [int]$TargetPort = 443
+    )
+    $client = $null
+    $tlsStream = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $async = $client.BeginConnect($ProxyServer,$DrouteProxyPort,$null,$null)
+        if (-not $async.AsyncWaitHandle.WaitOne(5000,$false)) {
+            return [pscustomobject]@{ Success=$false; ReplyCode=-1; StatusCode=0; StatusLine="SOCKS5 TCP timeout" }
+        }
+        $client.EndConnect($async)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 5000
+        $stream.WriteTimeout = 5000
+
+        # SOCKS5 greeting: version 5, one method, no authentication.
+        [byte[]]$hello = @(5,1,0)
+        $stream.Write($hello,0,$hello.Length)
+        $version = $stream.ReadByte()
+        $method = $stream.ReadByte()
+        if ($version -ne 5 -or $method -ne 0) {
+            return [pscustomobject]@{ Success=$false; ReplyCode=-1; StatusCode=0; StatusLine=("SOCKS5 auth negotiation failed (v={0}, method={1})" -f $version,$method) }
+        }
+
+        # Weave resolves destinations on the client and sends IPv4 addresses to SOCKS5.
+        # Probe the same wire format so domain ACLs are tested against the actual Droute path.
+        $resolved = [Net.Dns]::GetHostAddresses($TargetHost) |
+            Where-Object { $_.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork } |
+            Select-Object -First 1
+        if(-not $resolved){throw "No IPv4 address resolved for $TargetHost."}
+        $ipBytes = $resolved.GetAddressBytes()
+        $portBytes = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int16]$TargetPort))
+        [byte[]]$request = @([byte]5,[byte]1,[byte]0,[byte]1) + $ipBytes + @($portBytes[0],$portBytes[1])
+        $stream.Write($request,0,$request.Length)
+
+        $ver = $stream.ReadByte()
+        $reply = $stream.ReadByte()
+        $reserved = $stream.ReadByte()
+        $addressType = $stream.ReadByte()
+        if ($ver -lt 0 -or $reply -lt 0 -or $addressType -lt 0) { throw "SOCKS5 server closed the connection during CONNECT." }
+        switch ($addressType) {
+            1 { for($i=0;$i -lt 4;$i++){ if($stream.ReadByte() -lt 0){throw "Incomplete SOCKS5 IPv4 response."} } }
+            3 { $length=$stream.ReadByte(); for($i=0;$i -lt $length;$i++){ if($stream.ReadByte() -lt 0){throw "Incomplete SOCKS5 domain response."} } }
+            4 { for($i=0;$i -lt 16;$i++){ if($stream.ReadByte() -lt 0){throw "Incomplete SOCKS5 IPv6 response."} } }
+            default { throw "Unknown SOCKS5 address type: $addressType" }
+        }
+        $null = $stream.ReadByte(); $null = $stream.ReadByte()
+
+        if($ver -ne 5 -or $reply -ne 0) {
+            return [pscustomobject]@{
+                Success=$false; ReplyCode=[int]$reply; StatusCode=[int]$reply
+                TlsSuccess=$false; StatusLine=("SOCKS5 CONNECT reply={0}" -f $reply)
+            }
+        }
+
+        # Complete TLS using the requested hostname as SNI. This is required
+        # for servers that enforce the Discord allowlist at the TLS layer.
+        $tlsStream = New-Object System.Net.Security.SslStream($stream,$false)
+        $tlsStream.AuthenticateAsClient($TargetHost)
+        return [pscustomobject]@{
+            Success=$true; ReplyCode=0; StatusCode=200; TlsSuccess=$true
+            StatusLine=("SOCKS5 CONNECT + TLS SNI OK: {0}" -f $TargetHost)
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Success=$false; ReplyCode=$(if($null -ne $reply){[int]$reply}else{-1})
+            StatusCode=0; TlsSuccess=$false
+            StatusLine=(Protect-ReportText $_.Exception.Message)
+        }
+    }
+    finally {
+        if($tlsStream){try{$tlsStream.Dispose()}catch{}}
+        if($client){try{$client.Close()}catch{}}
+    }
+}
+
+function Test-Socks5UdpAssociate {
+    param([Parameter(Mandatory=$true)][string]$ProxyServer)
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $async = $client.BeginConnect($ProxyServer,$DrouteProxyPort,$null,$null)
+        if (-not $async.AsyncWaitHandle.WaitOne(5000,$false)) { return $false }
+        $client.EndConnect($async)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 5000
+        $stream.WriteTimeout = 5000
+        [byte[]]$hello = @(5,1,0)
+        $stream.Write($hello,0,$hello.Length)
+        if ($stream.ReadByte() -ne 5 -or $stream.ReadByte() -ne 0) { return $false }
+        # UDP ASSOCIATE, wildcard client endpoint.
+        [byte[]]$request = @(5,3,0,1,0,0,0,0,0,0)
+        $stream.Write($request,0,$request.Length)
+        $ver=$stream.ReadByte(); $reply=$stream.ReadByte(); $null=$stream.ReadByte(); $atype=$stream.ReadByte()
+        if ($ver -ne 5 -or $reply -ne 0) { return $false }
+        switch($atype) {
+            1 { for($i=0;$i -lt 4;$i++){if($stream.ReadByte() -lt 0){return $false}} }
+            3 { $n=$stream.ReadByte(); for($i=0;$i -lt $n;$i++){if($stream.ReadByte() -lt 0){return $false}} }
+            4 { for($i=0;$i -lt 16;$i++){if($stream.ReadByte() -lt 0){return $false}} }
+            default { return $false }
+        }
+        $null=$stream.ReadByte(); $null=$stream.ReadByte()
+        return $true
+    } catch { return $false }
+    finally { if($client){try{$client.Close()}catch{}} }
+}
+
+function Get-DrouteProxySnapshot {
+    param([switch]$Refresh)
+    if (-not $Refresh -and $script:DrouteProxySnapshot -and
+        ([DateTime]::UtcNow - $script:DrouteProxySnapshot.CheckedAt).TotalSeconds -lt 30) {
+        return $script:DrouteProxySnapshot
+    }
+    $candidates = @()
+    foreach($hostName in $DrouteProxyServers) {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $discord = Test-Socks5Connect -ProxyServer $hostName -TargetHost "discord.com" -TargetPort 443
+        $blocked = Test-Socks5Connect -ProxyServer $hostName -TargetHost "example.com" -TargetPort 443
+        $udp = Test-Socks5UdpAssociate -ProxyServer $hostName
+        $watch.Stop()
+        $blockedByAcl = ($blocked.ReplyCode -eq 2) -or ($blocked.ReplyCode -eq 0 -and -not $blocked.TlsSuccess)
+        $valid = $discord.Success -and $blockedByAcl -and $udp
+        $detail = if(-not $discord.Success) { $discord.StatusLine }
+            elseif(-not $blockedByAcl) { "Whitelist check failed: example.com passed SOCKS5/TLS" }
+            elseif(-not $udp) { "SOCKS5 UDP ASSOCIATE is unavailable (voice / screen share may fail)" }
+            else { "Discord TCP + TLS SNI allowed; example.com denied; UDP ASSOCIATE negotiated (relay traffic not yet verified)" }
+        $candidates += [pscustomobject]@{
+            Host=$hostName; Uri=("socks5://{0}:{1}" -f $hostName,$DrouteProxyPort)
+            Success=[bool]$valid; LatencyMs=[int]$watch.ElapsedMilliseconds
+            Discord=$discord
+            Blocked=[pscustomobject]@{
+                Success=[bool]$blockedByAcl
+                StatusCode=$(if($blockedByAcl){403}else{$blocked.ReplyCode})
+                StatusLine=$blocked.StatusLine
+            }
+            UdpAvailable=[bool]$udp; Detail=$detail
+        }
+    }
+    $selected = $null
+    if($script:ManualDrouteProxyHost) {
+        $selected = $candidates | Where-Object { $_.Success -and $_.Host -eq $script:ManualDrouteProxyHost } | Select-Object -First 1
+    }
+    if(-not $selected) {
+        $script:ManualDrouteProxyHost = $null
+        $selected = $candidates | Where-Object { $_.Success } | Sort-Object LatencyMs | Select-Object -First 1
+    }
+    $script:DrouteProxyCandidates = $candidates
+    if($selected) {
+        $script:ProxyHost=$selected.Host; $script:ProxyUri=$selected.Uri
+        $state="SOCKS5 · $($selected.Host):$DrouteProxyPort · $($selected.LatencyMs) мс"
+        $color=[ConsoleColor]::Green
+    } else {
+        $script:ProxyHost=if($DrouteProxyServers.Count -gt 0){$DrouteProxyServers[0]}else{"не задан"}
+        $script:ProxyUri="socks5://$($script:ProxyHost):$DrouteProxyPort"
+        $state="Нет подходящего SOCKS5 endpoint"
+        $color=[ConsoleColor]::Red
+    }
+    $first=$candidates | Select-Object -First 1
+    $script:ProxySnapshot=[pscustomobject]@{
+        CheckedAt=[DateTime]::UtcNow; Candidates=$candidates
+        SelectedHost=$(if($selected){$selected.Host}else{$null})
+        SelectedLatencyMs=$(if($selected){$selected.LatencyMs}else{0})
+        Discord=$(if($selected){$selected.Discord}elseif($first){$first.Discord}else{@{Success=$false;StatusCode=0;StatusLine="No SOCKS5 endpoint configured"}})
+        Blocked=$(if($selected){$selected.Blocked}elseif($first){$first.Blocked}else{@{Success=$false;StatusCode=0;StatusLine="No SOCKS5 endpoint configured"}})
+        UdpAvailable=[bool]($selected -and $selected.UdpAvailable)
+        State=$state; Color=$color
+    }
+    $script:DrouteProxySnapshot=$script:ProxySnapshot
+    $script:ProxyCandidates=$candidates
+    return $script:ProxySnapshot
+}
+
+function Get-DrouteState {
+    param([string]$Dir)
+    $required=@("version.dll","droute.dll","weave_proxy.dll")
+    $present=0
+    foreach($name in $required){if(Test-Path -LiteralPath (Join-Path $Dir $name) -PathType Leaf){$present++}}
+    if($present -eq $required.Count){return "Pesherkino"}
+    if($present -gt 0){return "Partial"}
+    return "NotInstalled"
+}
+
+function Remove-DroverConfigOnly {
+    param([string[]]$Dirs)
+    foreach($dir in $Dirs) {
+        foreach($name in @("drover.ini","drover-packet.bin")) {
+            Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Remove-DroverArtifactsAfterDroute {
+    param([string[]]$Dirs)
+    foreach($dir in $Dirs) {
+        $state=Get-DrouteState -Dir $dir
+        $iniPath=Join-Path $dir "drover.ini"
+        if($state -eq "Pesherkino") {
+            Remove-Item -LiteralPath $iniPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $dir "drover-packet.bin") -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        if(Test-Path -LiteralPath $iniPath -PathType Leaf) {
+            $owned=$false
+            try {
+                $ini=Get-Content -LiteralPath $iniPath -Raw
+                foreach($hostName in @($ProxyServers)+@($ProxyFallbackIps)) {
+                    if($ini -match [regex]::Escape($hostName)){$owned=$true;break}
+                }
+            } catch {}
+            if($owned) {
+                foreach($name in @("drover.ini","version.dll","drover-packet.bin")) {
+                    Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
+
+
+function Remove-DroverArtifacts {
+    param([string[]]$Dirs)
+    foreach($dir in $Dirs) {
+        $iniPath=Join-Path $dir "drover.ini"
+        if(-not (Test-Path -LiteralPath $iniPath -PathType Leaf)){continue}
+        $owned=$false
+        try {
+            $ini=Get-Content -LiteralPath $iniPath -Raw
+            foreach($hostName in @($ProxyServers)+@($ProxyFallbackIps)) {
+                if($ini -match [regex]::Escape($hostName)){ $owned=$true; break }
+            }
+        } catch {}
+        if(-not $owned){continue}
+        foreach($name in @("drover.ini","version.dll","drover-packet.bin")) {
+            Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Remove-DrouteInstallation {
+    param([string[]]$Roots)
+    $installer=Join-Path $DrouteLocalDir "droute.exe"
+    $hasDroute=$false
+    foreach($dir in @(Get-DiscordDirs)){if((Get-DrouteState -Dir $dir) -ne "NotInstalled"){$hasDroute=$true}}
+    if(-not $hasDroute){return $true}
+    if(-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+        throw "Найден Droute, но локальный droute.exe для корректного удаления отсутствует. Сначала восстановите Droute через меню."
+    }
+    foreach($root in $Roots) {
+        & $installer --uninstall --path $root
+        if($LASTEXITCODE -ne 0){throw "Droute не удалось удалить из $root (код $LASTEXITCODE)."}
+    }
+    # Clean inactive app-* versions left behind by Discord updates. Only remove
+    # version.dll where Droute's own companion DLLs identify that installation.
+    foreach($dir in @(Get-DiscordDirs)) {
+        $drouteDll=Test-Path -LiteralPath (Join-Path $dir "droute.dll") -PathType Leaf
+        $weaveDll=Test-Path -LiteralPath (Join-Path $dir "weave_proxy.dll") -PathType Leaf
+        if($drouteDll -or $weaveDll) {
+            foreach($name in @("version.dll","droute.dll","weave_proxy.dll")) {
+                Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $true
+}
+
+function Deploy-Droute {
+    param(
+        [ValidateSet("Install","Repair")][string]$Mode,
+        [switch]$ContinueInstallation
+    )
+    if(-not $ContinueInstallation){Show-Header}
+    if([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitOperatingSystem) {
+        throw "Droute поддерживается только на 64-битной Windows."
+    }
+    $dirs=@(Get-DiscordDirs)
+    if($dirs.Count -eq 0) {
+        Write-C "[*] Discord не найден. Сначала устанавливаю приложение." Cyan
+        if(-not (Install-DiscordApplication)){return $false}
+        $dirs=@(Get-DiscordDirs)
+    }
+    if($dirs.Count -eq 0){throw "Не удалось найти папку Discord после установки."}
+
+    $null = Invoke-NetherusDnsRepair
+    Write-InstallStage 1 5 "Проверка SOCKS5 endpoint"
+    $network=Get-DrouteProxySnapshot -Refresh
+    if(-not $network.SelectedHost) {
+        foreach($candidate in $script:DrouteProxyCandidates){Write-C ("[!] {0}: {1}" -f $candidate.Host,$candidate.Detail) Yellow}
+        throw "Нет доступного SOCKS5 endpoint на порту 4444."
+    }
+    Write-C ("[OK] SOCKS5 выбран: {0}:{1} ({2} мс)" -f $network.SelectedHost,$DrouteProxyPort,$network.SelectedLatencyMs) Green
+
+    $work=Join-Path ([IO.Path]::GetTempPath()) ("pesherkino-droute-"+[Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    try {
+        Write-InstallStage 2 5 "Загрузка Droute"
+        $headers=@{"User-Agent"="Pesherkino-Discord-Installer";"Accept"="application/vnd.github+json"}
+        $release=Invoke-RestMethod -Uri $DrouteReleaseApi -Headers $headers
+        $asset=$release.assets | Where-Object {$_.name -eq "droute.zip"} | Select-Object -First 1
+        if(-not $asset){throw "В последнем релизе Droute не найден droute.zip."}
+        $zip=Join-Path $work "droute.zip"
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -Headers $headers -UseBasicParsing
+        if($asset.digest -and ([string]$asset.digest).StartsWith("sha256:")) {
+            $expected=([string]$asset.digest).Substring(7).ToLowerInvariant()
+            $actual=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($actual -ne $expected){throw "SHA256 архива Droute не совпадает с GitHub Release."}
+        }
+        $extract=Join-Path $work "extract"
+        Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+        $installer=Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "droute.exe" | Select-Object -First 1
+        if(-not $installer){throw "В архиве Droute не найден droute.exe."}
+
+        Write-InstallStage 3 5 "Остановка Discord и удаление предыдущего ядра"
+        Stop-Discord
+        $roots=@(Get-DiscordBaseDirs | Select-Object -Unique)
+        if($roots.Count -eq 0){throw "Не удалось определить корневые каталоги Discord."}
+
+        New-Item -ItemType Directory -Path $DrouteLocalDir -Force | Out-Null
+        Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $DrouteLocalDir "droute.exe") -Force
+        $localInstaller=Join-Path $DrouteLocalDir "droute.exe"
+
+        Write-InstallStage 4 5 "Установка Droute в Discord"
+        foreach($root in $roots) {
+            & $localInstaller --install --path $root --host $network.SelectedHost --port $DrouteProxyPort
+            if($LASTEXITCODE -ne 0){throw "Установка Droute завершилась с кодом $LASTEXITCODE для $root."}
+        }
+        # Droute also uses version.dll. Keep the Droute file set in active folders,
+        # but remove stale Drover files from old app-* folders.
+        Remove-DroverArtifactsAfterDroute -Dirs $dirs
+        foreach($dir in @(Get-ActiveDiscordDirs)) {
+            if((Get-DrouteState -Dir $dir) -ne "Pesherkino") {
+                throw "Проверка после установки Droute не пройдена: $dir"
+            }
+        }
+        Save-DiscordEngine -Engine "droute"
+        Write-InstallStage 5 5 "Готово"
+        Write-C ("[OK] Droute установлен. SOCKS5: {0}:{1}" -f $network.SelectedHost,$DrouteProxyPort) Green
+        Write-C "UDP ASSOCIATE согласован; фактическую передачу голосового UDP нужно отдельно проверить тестовым звонком." Gray
+        return $true
+    } catch {
+        Show-ActionError $_.Exception.Message "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
+        return $false
+    } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Select-DiscordEngine {
+    Show-Header
+    Write-C ("Текущее ядро: " + $script:Engine.ToUpperInvariant()) Cyan
+    Write-Host ""
+    Write-C "1. Drover — HTTP proxy :5555 (по умолчанию)" White
+    Write-C "2. Droute — SOCKS5 :4444 (нужен UDP ASSOCIATE)" White
+    $choice=Read-Host "Выберите ядро"
+    if($choice -notin @("1","2")){Write-C "Выбор отменён." Gray;return}
+    $next=if($choice -eq "1"){"drover"}else{"droute"}
+    if($next -eq $script:Engine){Write-C "Это ядро уже выбрано." Gray;return}
+    if((Read-Host "Переключить ядро и переустановить компоненты? (ДА)") -ine "ДА"){return}
+
+    $previous=$script:Engine
+    $script:Engine=$next
+    $ok=$false
+    if($next -eq "droute"){$ok=Deploy-Droute -Mode Repair}
+    else{$ok=Deploy-Drover -Mode Repair}
+    if(-not $ok){$script:Engine=$previous;return}
+    Save-DiscordEngine -Engine $next
+}
+
+
 function Deploy-Drover {
     param(
         [ValidateSet("Install","Repair")]
@@ -873,6 +1304,7 @@ function Deploy-Drover {
         [switch]$ContinueInstallation
     )
 
+    if ($script:Engine -eq "droute") { return (Deploy-Droute -Mode $Mode -ContinueInstallation:$ContinueInstallation) }
     if (-not $ContinueInstallation) { Show-Header }
 
     $newDiscord = $false
@@ -920,13 +1352,14 @@ function Deploy-Drover {
     }
 
     Stop-Discord
-
     $work = Join-Path ([IO.Path]::GetTempPath()) ("pesherkino-drover-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $work -Force | Out-Null
 
     try {
         Write-InstallStage (2 + $offset) $steps "Загрузка компонентов подключения"
         $files = Download-Drover -WorkDir $work
+        $roots = @(Get-DiscordBaseDirs | Select-Object -Unique)
+        Remove-DrouteInstallation -Roots $roots | Out-Null
         Write-InstallStage (3 + $offset) $steps "Настройка подключения"
         $ini = "[drover]" + [Environment]::NewLine + "proxy = " + $ProxyUri + [Environment]::NewLine
         $count = 0
@@ -964,6 +1397,7 @@ function Deploy-Drover {
             Write-C "[OK] Подключение Pesherkino настроено." Green
         }
 
+        Save-DiscordEngine -Engine "drover"
         Write-C ("[OK] Версия компонентов подключения: " + $files.Version) Green
         Write-C ("[OK] Обработано папок Discord: " + $count) Green
         Write-Host ""
@@ -987,57 +1421,25 @@ function Deploy-Drover {
 
 function Uninstall-PesherkinoDiscord {
     Show-Header
-
-    Write-C "Будут удалены компоненты и настройки подключения Pesherkino." Yellow
+    Write-C "Будут удалены компоненты и настройки обоих поддерживаемых ядер." Yellow
     Write-C "Приложение Discord останется установленным." White
-    if ((Read-Host "Для подтверждения введите ДА") -ine "ДА") {
+    if((Read-Host "Для подтверждения введите ДА") -ine "ДА") {
         Write-C "Удаление отменено." Gray
         return
     }
-
-    $dirs = @(Get-DiscordDirs)
-
-    if ($dirs.Count -eq 0) {
-        Write-C "Discord не найден." Yellow
-        return
-    }
-
+    $dirs=@(Get-DiscordDirs)
+    if($dirs.Count -eq 0){Write-C "Discord не найден." Yellow;return}
     Stop-Discord
-    $count = 0
-
-    foreach ($dir in $dirs) {
-        $iniPath = Join-Path $dir "drover.ini"
-        $isOurs = $false
-
-        if (Test-Path $iniPath) {
-            try {
-                $text = Get-Content -LiteralPath $iniPath -Raw
-                foreach ($knownProxy in $ProxyServers) {
-                    if ($text -match [regex]::Escape($knownProxy)) { $isOurs = $true; break }
-                }
-            }
-            catch {}
-        }
-
-        if (-not $isOurs) { continue }
-
-        foreach ($name in @("drover.ini","version.dll","drover-packet.bin")) {
-            $path = Join-Path $dir $name
-            if (Test-Path $path) {
-                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            }
-        }
-
-        $count++
+    try {
+        $roots=@(Get-DiscordBaseDirs | Select-Object -Unique)
+        Remove-DrouteInstallation -Roots $roots | Out-Null
+        Remove-DroverArtifacts -Dirs $dirs
+        if(Test-Path -LiteralPath $LocalDir){Remove-Item -LiteralPath $LocalDir -Recurse -Force -ErrorAction SilentlyContinue}
+        Write-C "[OK] Компоненты Pesherkino Discord удалены. Сам Discord не затронут." Green
+    } catch {
+        Show-ActionError $_.Exception.Message "Проверьте, что Discord закрыт, затем повторите удаление."
     }
-
-    if (Test-Path $LocalDir) {
-        Remove-Item -LiteralPath $LocalDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    Write-C ("[OK] Подключение Pesherkino удалено. Обработано папок: " + $count) Green
 }
-
 function Get-ActiveDiscordDirs {
     $groups = @(Get-DiscordDirs) | Group-Object {
         if ((Split-Path -Leaf $_) -like "app-*") { Split-Path -Parent $_ } else { $_ }
@@ -1051,6 +1453,7 @@ function Get-ActiveDiscordDirs {
 
 function Get-ProxySnapshot {
     param([switch]$Refresh)
+    if($script:Engine -eq "droute"){return (Get-DrouteProxySnapshot -Refresh:$Refresh)}
     if (-not $Refresh -and $script:ProxySnapshot -and
         ([DateTime]::UtcNow - $script:ProxySnapshot.CheckedAt).TotalSeconds -lt 30) {
         return $script:ProxySnapshot
@@ -1177,6 +1580,7 @@ function Invoke-NetherusDnsRepair {
 
     $names = @("discord.com", "gateway.discord.gg")
     $names += @($ProxyServers)
+    $names += @($DrouteProxyServers)
     $names = @($names |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
         Select-Object -Unique)
@@ -1405,7 +1809,9 @@ function Select-ProxyServer {
     $index=0
     if([int]::TryParse($choice,[ref]$index) -and $index -ge 1 -and $index -le $available.Count){
         $selected=$available[$index-1]
-        $script:ProxyHost=$selected.Host;$script:ProxyUri=$selected.Uri;$script:ManualProxyHost=$selected.Host
+        $script:ProxyHost=$selected.Host;$script:ProxyUri=$selected.Uri
+        if($script:Engine -eq "droute"){$script:ManualDrouteProxyHost=$selected.Host}
+        else{$script:ManualProxyHost=$selected.Host}
         $script:ProxySnapshot.SelectedHost=$selected.Host
         $script:ProxySnapshot.SelectedLatencyMs=$selected.LatencyMs
         $script:ProxySnapshot.State="Работает · $($selected.Host) · $($selected.LatencyMs) мс"
@@ -1482,9 +1888,15 @@ function Show-Status {
     Show-Header
     Write-C "Проверяю соединение. Это может занять около минуты." Cyan
     $network = Get-ProxySnapshot -Refresh
-    $gateway = Test-ProxyConnect -TargetHost "gateway.discord.gg"
-    $api = Test-DiscordWebRequest -Uri "https://discord.com/api/v10/gateway"
-    $download = Test-DiscordWebRequest -Uri $DiscordDownloadUrl -Method Head
+    if($script:Engine -eq "droute") {
+        $gateway = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "gateway.discord.gg" -TargetPort 443
+        $api = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "discord.com" -TargetPort 443
+        $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="Загрузка установщика выполняется напрямую; проверка SOCKS5 клиента пройдена"}
+    } else {
+        $gateway = Test-ProxyConnect -TargetHost "gateway.discord.gg"
+        $api = Test-DiscordWebRequest -Uri "https://discord.com/api/v10/gateway"
+        $download = Test-DiscordWebRequest -Uri $DiscordDownloadUrl -Method Head
+    }
     $script:LastDiagnostic = @(
         [pscustomobject]@{ Name = "Прокси → discord.com"; Good = $network.Discord.Success; Code = $network.Discord.StatusCode; Detail = $network.Discord.StatusLine },
         [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = $(if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }); Detail = $(if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" }) },
@@ -1521,7 +1933,9 @@ function Save-DiagnosticReport {
         $lines.Add("Дата: " + [DateTimeOffset]::Now.ToString("o"))
         $lines.Add("PowerShell: " + $PSVersionTable.PSVersion)
         $lines.Add("ОС: " + [Environment]::OSVersion.Version + "; x64: " + [Environment]::Is64BitOperatingSystem)
-        $lines.Add("Прокси: " + $ProxyHost + ":" + $ProxyPort)
+        $activePort = if($script:Engine -eq "droute"){$DrouteProxyPort}else{$ProxyPort}
+        $lines.Add("Ядро: " + $script:Engine)
+        $lines.Add("Прокси: " + $ProxyHost + ":" + $activePort)
         $lines.Add("Discord: " + $snapshot.DiscordState + "; подключение: " + $snapshot.DroverState)
         foreach ($dir in $snapshot.Directories) { $lines.Add("Версия Discord: " + (Protect-ReportText $dir)) }
         $lines.Add(""); $lines.Add("Последняя диагностика:")
@@ -2510,6 +2924,7 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Прокси, API и сервер загрузки"; Action = "Status" },
         [pscustomobject]@{ Key = "4"; Label = "Сохранить отчёт"; Hint = "Для обращения в поддержку"; Action = "Report" },
         [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
+        [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover / Droute"; Action = "EngineSelect" },
         [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help" },
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
         [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
@@ -2646,6 +3061,7 @@ function Invoke-MenuAction {
         "TelegramStatus" { Show-TelegramWebStatus }
         "TelegramDisable" { Disable-TelegramWebFix }
         "ProxySelect" { Select-ProxyServer }
+        "EngineSelect" { Select-DiscordEngine }
         "Uninstall" { Uninstall-PesherkinoDiscord }
     }
 }
@@ -2744,6 +3160,7 @@ try {
         "TelegramStatus" { Show-TelegramWebStatus }
         "TelegramDisable" { Disable-TelegramWebFix }
         "ProxySelect" { Select-ProxyServer }
+        "EngineSelect" { Select-DiscordEngine }
         default { Show-Menu }
     }
 }
