@@ -1171,28 +1171,82 @@ function Remove-DroverArtifacts {
 
 function Remove-DrouteInstallation {
     param([string[]]$Roots)
+
+    # droute.dll / weave_proxy.dll однозначно указывают на Droute.
+    # Один version.dll неоднозначен: его использует и Drover, поэтому
+    # не считаем его доказательством Droute и не удаляем вслепую.
+    $discordDirs=@(Get-DiscordDirs)
+    $drouteDirs=@(
+        foreach($dir in $discordDirs) {
+            $drouteDll=Test-Path -LiteralPath (Join-Path $dir "droute.dll") -PathType Leaf
+            $weaveDll=Test-Path -LiteralPath (Join-Path $dir "weave_proxy.dll") -PathType Leaf
+            if($drouteDll -or $weaveDll){$dir}
+        }
+    )
+
+    if($drouteDirs.Count -eq 0) {
+        # Droute не установлен либо остался только неоднозначный version.dll.
+        # При установке Drover он будет заменён штатным файлом Drover.
+        return $true
+    }
+
     $installer=Join-Path $DrouteLocalDir "droute.exe"
-    $hasDroute=$false
-    foreach($dir in @(Get-DiscordDirs)){if((Get-DrouteState -Dir $dir) -ne "NotInstalled"){$hasDroute=$true}}
-    if(-not $hasDroute){return $true}
-    if(-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-        throw "Найден Droute, но локальный droute.exe для корректного удаления отсутствует. Сначала восстановите Droute через меню."
-    }
-    foreach($root in $Roots) {
-        & $installer --uninstall --path $root
-        if($LASTEXITCODE -ne 0){throw "Droute не удалось удалить из $root (код $LASTEXITCODE)."}
-    }
-    # Clean inactive app-* versions left behind by Discord updates. Only remove
-    # version.dll where Droute's own companion DLLs identify that installation.
-    foreach($dir in @(Get-DiscordDirs)) {
-        $drouteDll=Test-Path -LiteralPath (Join-Path $dir "droute.dll") -PathType Leaf
-        $weaveDll=Test-Path -LiteralPath (Join-Path $dir "weave_proxy.dll") -PathType Leaf
-        if($drouteDll -or $weaveDll) {
-            foreach($name in @("version.dll","droute.dll","weave_proxy.dll")) {
-                Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+    $installerAvailable=Test-Path -LiteralPath $installer -PathType Leaf
+
+    if($installerAvailable) {
+        foreach($root in @($Roots)) {
+            if([string]::IsNullOrWhiteSpace([string]$root)){continue}
+            $rootPath=[IO.Path]::GetFullPath([string]$root).TrimEnd('\') + '\'
+            $hasDrouteInRoot=$false
+            foreach($dir in $drouteDirs) {
+                $dirPath=[IO.Path]::GetFullPath([string]$dir)
+                if($dirPath.Equals($rootPath.TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase) -or
+                   $dirPath.StartsWith($rootPath,[StringComparison]::OrdinalIgnoreCase)) {
+                    $hasDrouteInRoot=$true
+                    break
+                }
+            }
+            # Не вызываем uninstall для Discord-каталогов, где Droute нет:
+            # некоторые версии установщика считают это ошибкой.
+            if(-not $hasDrouteInRoot){continue}
+
+            & $installer --uninstall --path $root
+            $exitCode=$LASTEXITCODE
+            if($exitCode -ne 0) {
+                Write-C ("[!] Штатное удаление Droute из {0} завершилось с кодом {1}. Проверяю и очищаю остатки." -f $root,$exitCode) Yellow
             }
         }
     }
+    else {
+        Write-C "[!] Локальный droute.exe отсутствует. Выполняю безопасную очистку подтверждённых файлов Droute." Yellow
+    }
+
+    # Recovery для прерванной/повреждённой установки: удаляем только каталоги,
+    # в которых до очистки были найдены droute.dll или weave_proxy.dll.
+    # version.dll удаляется только вместе с таким подтверждённым набором.
+    foreach($dir in $drouteDirs) {
+        foreach($name in @("version.dll","droute.dll","weave_proxy.dll")) {
+            $file=Join-Path $dir $name
+            if(Test-Path -LiteralPath $file -PathType Leaf) {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Не продолжаем установку другого ядра, если Droute-компоненты остались.
+    $remaining=@(
+        foreach($dir in @(Get-DiscordDirs)) {
+            foreach($name in @("droute.dll","weave_proxy.dll")) {
+                $file=Join-Path $dir $name
+                if(Test-Path -LiteralPath $file -PathType Leaf){$file}
+            }
+        }
+    )
+    if($remaining.Count -gt 0) {
+        throw ("Не удалось полностью очистить остатки Droute: " + ($remaining -join ", "))
+    }
+
+    Write-C ("[OK] Остатки Droute очищены в каталогах: {0}" -f $drouteDirs.Count) Green
     return $true
 }
 
