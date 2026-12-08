@@ -83,6 +83,10 @@ try {
         }
     }
 } catch { $script:Engine = "drover" }
+if($script:Engine -eq "droute" -and $DrouteProxyServers.Count -gt 0) {
+    $ProxyHost = $DrouteProxyServers[0]
+    $ProxyUri = "socks5://" + $ProxyHost + ":" + $DrouteProxyPort
+}
 $TelegramLocalDir = Join-Path $env:LOCALAPPDATA "Pesherkino\TelegramWebFix"
 $TelegramCandidatesFile = Join-Path $TelegramLocalDir "telegram-ip-candidates.txt"
 $TelegramIpFile = Join-Path $TelegramLocalDir "telegram-web-ip.cfg"
