@@ -1,14 +1,18 @@
-# Установка 3proxy для Pesherkino Droute
+# 3proxy для Pesherkino Droute
 
-Инструкция для Ubuntu 22.04+ / Debian 12+.
-Endpoint: `cdn.france.pesherkino.com:4444`.
-Протокол: SOCKS5 без запроса логина и пароля.
+Инструкция по установке и настройке SOCKS5-сервера для движка **Droute** в Pesherkino Fix.
 
-> **Важно о публичном доступе.** SOCKS5 без пароля, открытый для всего интернета, остаётся публичным прокси. В этой конфигурации TCP ограничивается Discord whitelist по TLS SNI, а UDP ограничивается портами. Ограничение UDP только по портам **не гарантирует**, что назначения принадлежат Discord: для строгого Discord-only UDP нужен актуальный IP/CIDR allowlist Discord. Не размещайте на таком узле другие чувствительные сервисы и следите за трафиком.
+- ОС: Ubuntu 22.04+ / Debian 12+
+- SOCKS5 endpoint: `cdn.france.pesherkino.com:4444`
+- TCP listener: `4444/tcp`
+- UDP relay (клиентская сторона): `40000-40100/udp`
+- Авторизация SOCKS5: без логина и пароля
+
+> **Безопасность.** Если открыть порт 4444 всему интернету, получится публичный SOCKS5 без пароля. Текущая конфигурация ограничивает TCP по Discord TLS SNI, а UDP — по портам назначения. UDP-правило не проверяет, что IP назначения принадлежит Discord. Для строгого Discord-only UDP нужен актуальный список Discord IP/CIDR. Не используйте этот сервер как универсальный публичный прокси.
 
 ## 1. Установить 3proxy
 
-Используется официальный подписанный APT-репозиторий 3proxy.
+Используется официальный APT-репозиторий 3proxy:
 
 ```bash
 sudo apt update
@@ -29,18 +33,20 @@ sudo apt update
 sudo apt install -y 3proxy
 ```
 
-Проверить бинарный файл:
+Проверь путь к бинарному файлу:
 
 ```bash
 command -v 3proxy
 3proxy --help
 ```
 
-Официальный репозиторий и инструкции: https://github.com/3proxy/3proxy
+В примере ниже используется путь `/usr/bin/3proxy`. Если у тебя другой путь, укажи его в systemd unit на шаге 4.
 
-## 2. Создать пользователя и каталоги
+Официальная документация: https://3proxy.org/doc/
 
-Запускать сервис от отдельного непривилегированного пользователя:
+## 2. Создать системного пользователя и каталоги
+
+3proxy будет работать не от root, а от отдельного пользователя:
 
 ```bash
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin drouteproxy 2>/dev/null || true
@@ -48,16 +54,22 @@ sudo install -d -o drouteproxy -g drouteproxy -m 0750 /var/log/3proxy
 sudo install -d -o root -g root -m 0755 /etc/3proxy
 ```
 
-## 3. Настроить 3proxy
+## 3. Создать конфигурацию SOCKS5
 
-Создать конфигурацию:
+Создай или открой файл:
 
 ```bash
-sudo tee /etc/3proxy/droute-socks5.cfg >/dev/null <<'EOF'
+sudo nano /etc/3proxy/droute-socks5.cfg
+```
+
+Вставь конфигурацию целиком. Важно: строки `allow`, `parent` и `socks` — это **директивы внутри файла**, а не команды для ввода непосредственно в Linux shell.
+
+```ini
 # ==========================================
 # PESHERKINO / NETHERUS
 # Droute SOCKS5
-# Port: 4444
+# TCP: 4444
+# UDP relay client-side range: 40000-40100
 # ==========================================
 
 nserver 8.8.8.8
@@ -70,58 +82,70 @@ maxconn 200
 log /var/log/3proxy/droute.log D
 rotate 14
 
-# SOCKS5 без запроса логина/пароля.
-# ACL остаётся включённым; ниже правила открывают доступ публично.
+# SOCKS5 без запроса логина и пароля.
+# ACL остаётся включённым.
 auth iponly
 
-# UDP relay: разрешены только Discord voice-подобные порты.
-# ВНИМАНИЕ: это ограничение портов, а не проверка IP назначения.
+# UDP: разрешаем UDP ASSOCIATE только для указанных портов назначения.
+# Это фильтр по портам, а не по IP Discord.
 allow * * * 19294-19344,50000-65535 UDPASSOC
 
 # Фиксированный диапазон UDP relay на стороне клиента.
-# Диапазон должен входить в net.ipv4.ip_local_port_range.
+# Это портовый диапазон, который 3proxy сообщает SOCKS5-клиенту.
 parent 1000 intport 0.0.0.0 40000-40100
 
-# TCP CONNECT: допустимые порты HTTPS / Discord RTC.
+# TCP: разрешённые порты для TLS/CONNECT.
+# Следующая parent tls перенаправляет запрос на локальную проверку SNI.
 allow * * * 443,2048,2053,2083,2087,2096,8443 CONNECT
-
-# Извлечение hostname из TLS SNI для проверки whitelist.
 parent 1000 tls 0.0.0.0 0
 
-# Discord whitelist.
+# TCP: Discord whitelist по hostname из TLS SNI.
 allow * * discord.com,*.discord.com,discord.gg,*.discord.gg,discordapp.com,*.discordapp.com,discordapp.net,*.discordapp.net,discord.media,*.discord.media,discordcdn.com,*.discordcdn.com,discord.gift,*.discord.gift,discord.gifts,*.discord.gifts,discord.new,*.discord.new,discordstatus.com,*.discordstatus.com,discordsays.com,*.discordsays.com,discordactivities.com,*.discordactivities.com,discord-activities.com,*.discord-activities.com,discordpartygames.com,*.discordpartygames.com,discordmerch.com,*.discordmerch.com,dis.gd,*.dis.gd,discord-attachments-uploads-prd.storage.googleapis.com 443,2048,2053,2083,2087,2096,8443 CONNECT
 
-# Всё остальное запрещено.
+# Всё, что не прошло ACL, запрещено.
 deny *
 
 # SOCKS5 listener.
-# -u  = не запрашивать username/password.
-# -U3 = логировать и повторно авторизовывать каждое новое UDP-назначение.
+# -p4444: порт SOCKS5.
+# -i0.0.0.0: слушать на всех IPv4-интерфейсах.
+# -e194.122.84.4: внешний IPv4 сервера, сообщаемый для UDP relay.
+# -u: не запрашивать username/password.
+# -U3: логировать и повторно авторизовывать каждое новое UDP-назначение.
 socks -p4444 -i0.0.0.0 -e194.122.84.4 -u -U3
-EOF
+```
 
+Сохрани файл: `Ctrl+O` → `Enter` → `Ctrl+X`.
+
+### Что нужно заменить на другом сервере
+
+В строке:
+
+```ini
+socks -p4444 -i0.0.0.0 -e194.122.84.4 -u -U3
+```
+
+замени `194.122.84.4` на публичный IPv4 именно этого VPS. Это адрес, который 3proxy сообщает клиенту для UDP relay.
+
+Выставь права:
+
+```bash
 sudo chown root:drouteproxy /etc/3proxy/droute-socks5.cfg
 sudo chmod 0640 /etc/3proxy/droute-socks5.cfg
 ```
 
-### Важные параметры
-
-- `-p4444` — TCP-порт SOCKS5.
-- `-i0.0.0.0` — слушать на всех IPv4-интерфейсах.
-- `-u` — не запрашивать SOCKS5 username/password.
-- `-U3` — логировать и повторно проверять каждое новое UDP-назначение.
-- `intport 40000-40100` — фиксированный диапазон портов UDP relay, на которые подключается клиент.
-- `parent ... tls` — позволяет проверять hostname по TLS SNI для TCP CONNECT.
-
-В этой конфигурации `194.122.84.4` — публичный IPv4 текущего server-1. На другом сервере замените его на фактический публичный IPv4 узла: именно этот адрес 3proxy должен сообщать клиенту для UDP relay.
-
-Проверить системный диапазон ephemeral ports:
+### Проверить системный диапазон UDP-портов
 
 ```bash
-cat /proc/sys/net/ipv4/ip_local_port_range
+sysctl net.ipv4.ip_local_port_range
 ```
 
-Если диапазон `40000-40100` не входит в системный диапазон, измените его в конфигурации 3proxy на подходящий свободный диапазон и используйте тот же диапазон в UFW.
+Диапазон `40000-40100` должен находиться внутри системного диапазона. Например:
+
+```text
+net.ipv4.ip_local_port_range = 32768 60999
+```
+
+В таком случае `40000-40100` подходит. Если системный диапазон другой, выбери диапазон внутри него и одинаково укажи его в `intport` и UFW.
 
 ## 4. Создать systemd service
 
@@ -155,11 +179,20 @@ sudo systemctl enable --now droute-socks5
 sudo systemctl status droute-socks5 --no-pager -l
 ```
 
-Если `command -v 3proxy` показал путь, отличный от `/usr/bin/3proxy`, исправьте `ExecStart` в unit-файле.
+Если сервис не запустился, смотри причину:
+
+```bash
+sudo journalctl -u droute-socks5 -n 100 --no-pager
+```
 
 ## 5. Открыть порты в UFW
 
-Для публичного endpoint без пароля:
+Для публичного endpoint нужно разрешить **оба направления входящих подключений**:
+
+- `4444/tcp` — подключение Droute к SOCKS5;
+- `40000-40100/udp` — UDP relay после SOCKS5 UDP ASSOCIATE.
+
+Сначала убедись, что SSH разрешён в firewall, чтобы не потерять доступ к серверу. Затем:
 
 ```bash
 sudo ufw allow 4444/tcp comment "Pesherkino Droute SOCKS5"
@@ -168,26 +201,62 @@ sudo ufw reload
 sudo ufw status numbered
 ```
 
-Не открывайте весь UDP ephemeral range. Разрешайте только диапазон, указанный в `intport`.
+Не открывай весь UDP-диапазон. В UFW должен быть открыт тот же диапазон, который задан в директиве `intport`.
 
-Если сервер уже использует UFW, не выполняйте `ufw enable` вслепую: сначала проверьте, что SSH-порт разрешён, иначе можно потерять доступ к серверу.
+Если не хочешь делать endpoint публичным, вместо правил для всех адресов разреши только известные IP клиентов, например:
 
-## 6. Проверить запуск
+```bash
+sudo ufw allow from CLIENT_PUBLIC_IP to any port 4444 proto tcp
+sudo ufw allow from CLIENT_PUBLIC_IP to any port 40000:40100 proto udp
+```
+
+Если UFW разрешает порты, но соединение снаружи не проходит, проверь также firewall/security group в панели VPS-провайдера.
+
+## 6. Проверить сервис и TCP listener
+
+На сервере:
 
 ```bash
 systemctl status droute-socks5 --no-pager -l
 ss -ltnp | grep ':4444'
-sudo journalctl -u droute-socks5 -n 100 --no-pager
-sudo tail -n 100 /var/log/3proxy/droute.log
+sudo journalctl -u droute-socks5 -n 50 --no-pager
+sudo tail -n 50 /var/log/3proxy/droute.log
 ```
 
-Ожидается TCP listener на `0.0.0.0:4444`.
+Ожидается listener вида:
 
-UDP relay-сокет появляется после SOCKS5 UDP ASSOCIATE, поэтому отсутствие UDP-сокета сразу после запуска сервиса само по себе не означает ошибку.
+```text
+LISTEN ... 0.0.0.0:4444 ...
+```
 
-## 7. Проверить TCP и whitelist
+Если listener отсутствует, проверь статус сервиса и журнал systemd.
 
-Discord должен проходить:
+### Проверка с Windows
+
+Сначала проверь доступность TCP-порта:
+
+```powershell
+Test-NetConnection cdn.france.pesherkino.com -Port 4444
+```
+
+Ожидаемое значение:
+
+```text
+TcpTestSucceeded : True
+```
+
+Если `False` или timeout:
+1. Проверь `ufw status numbered` на VPS — должно быть правило `4444/tcp`.
+2. Проверь, что 3proxy слушает `0.0.0.0:4444`.
+3. Проверь A-запись `cdn.france.pesherkino.com`.
+4. Проверь firewall/security group провайдера.
+5. Убедись, что порт 4444 не блокируется сетью клиента.
+
+**Успешное DNS-разрешение не подтверждает доступность TCP-порта.**
+
+## 7. Проверить TCP и Discord whitelist
+
+Локально на сервере Discord должен проходить через SOCKS5:
 
 ```bash
 curl -v --connect-timeout 10 \
@@ -195,7 +264,7 @@ curl -v --connect-timeout 10 \
   https://discord.com/api/v10/gateway
 ```
 
-Ожидаемый ответ — JSON с адресом Discord Gateway.
+Ожидаемый результат — успешный HTTP-ответ с JSON, содержащим адрес Discord Gateway.
 
 Посторонний домен должен быть заблокирован:
 
@@ -205,61 +274,86 @@ curl -v --connect-timeout 10 \
   https://example.com/
 ```
 
-Проверка с `--socks5` выполняет DNS-разрешение на клиенте, что соответствует текущему поведению Droute/Weave: сервер получает IP назначения, а TLS SNI используется для проверки hostname.
+В этой схеме первая TCP ACL направляет TLS-соединение на локальную проверку SNI, а следующая ACL разрешает только домены из Discord whitelist. Поэтому не удаляй и не переставляй строки `allow` и `parent ... tls` без проверки логики ACL.
 
-## 8. Проверить UDP
+## 8. Проверить UDP relay
 
-Проверка только SOCKS5 UDP ASSOCIATE подтверждает согласование relay, но **не доказывает**, что Discord Voice действительно передаёт UDP-пакеты.
+UDP-сокет может появиться только после того, как клиент установит SOCKS5 UDP ASSOCIATE. Поэтому отсутствие UDP-сокета сразу после запуска сервиса само по себе не означает неисправность.
 
-Проверяйте во время реального голосового звонка или Go Live:
+Для проверки во время голосового звонка или Go Live открой два SSH-окна.
+
+Первое — журнал 3proxy:
 
 ```bash
-sudo journalctl -u droute-socks5 -f
+sudo tail -F /var/log/3proxy/droute.log
 ```
 
-В другом окне:
+Второе — просмотр UDP-пакетов:
 
 ```bash
 sudo tcpdump -ni any 'udp portrange 40000-40100 or udp portrange 19294-19344 or udp portrange 50000-65535'
 ```
 
-Если UDP relay не работает:
-1. Убедитесь, что UFW разрешает UDP `40000-40100`.
-2. Проверьте `intport` и `net.ipv4.ip_local_port_range`.
-3. Убедитесь, что сервер объявляет клиенту корректный внешний IPv4 через `-e`.
-4. Проверьте, что облачный firewall провайдера также пропускает этот UDP-диапазон.
-5. Проверьте реальный UDP-трафик во время звонка — одной успешной UDP ASSOCIATE-проверки недостаточно.
+Важно различать две проверки:
 
-## 9. Логи и обслуживание
+- **UDP ASSOCIATE успешно согласован** — SOCKS5-клиент и сервер договорились об адресе/порте relay.
+- **Реальный UDP-трафик работает** — пакеты действительно проходят в обе стороны во время звонка или Go Live.
+
+Первая проверка не доказывает вторую.
+
+Если UDP не работает:
+1. Проверь, что в конфиге есть `parent 1000 intport 0.0.0.0 40000-40100`.
+2. Проверь, что UFW разрешает `40000:40100/udp`.
+3. Проверь, что диапазон входит в `net.ipv4.ip_local_port_range`.
+4. Проверь внешний IPv4 в параметре `-e`.
+5. Проверь UDP firewall/security group у VPS-провайдера.
+6. Проверь наличие реальных UDP-пакетов во время звонка.
+
+## 9. Обслуживание и диагностика
+
+Перезапуск после изменения конфигурации:
 
 ```bash
-# Перезапустить
 sudo systemctl restart droute-socks5
-
-# Статус
 sudo systemctl status droute-socks5 --no-pager -l
+```
 
-# Последние события systemd
+Последние сообщения systemd:
+
+```bash
 sudo journalctl -u droute-socks5 -n 100 --no-pager
-
-# Смотреть журнал 3proxy
-sudo tail -F /var/log/3proxy/droute.log
-
-# Проверить конфигурацию и listener
-sudo ss -ltnup | grep -E ':4444|:40000'
 ```
 
-После изменения конфигурации:
+Просмотр лога 3proxy:
 
 ```bash
-sudo systemctl restart droute-socks5
-sudo systemctl status droute-socks5 --no-pager -l
+sudo tail -F /var/log/3proxy/droute.log
 ```
 
-## 10. Что важно для эксплуатации
+Проверка TCP listener:
 
-- Не добавляйте широкие доменные маски вроде `*.googleapis.com`: это расширит TCP-доступ за пределы Discord.
-- Текущий UDP ACL ограничивает порты, но не Discord IP. Для строгого Discord-only UDP сформируйте и регулярно обновляйте список Discord IPv4/CIDR и разрешайте только эти назначения.
-- SOCKS5 без пароля открыт всем, кто может достучаться до порта. Контролируйте исходящий трафик, число соединений и нагрузку; при злоупотреблениях временно закрывайте endpoint на firewall.
-- Если нужно закрыть доступ для всех, кроме известных адресов, ограничьте входящие `4444/tcp` и `40000:40100/udp` по исходным IP в UFW и добавьте соответствующие client-IP ACL в 3proxy.
-- Не используйте этот endpoint как универсальный прокси для произвольного трафика.
+```bash
+sudo ss -ltnp | grep ':4444'
+```
+
+Проверка правил firewall:
+
+```bash
+sudo ufw status numbered
+```
+
+## 10. Эксплуатационные ограничения
+
+- Не добавляй широкие маски вроде `*.googleapis.com`: это расширит TCP-доступ за пределы Discord.
+- UDP ACL сейчас ограничивает только порты назначения. Он не подтверждает, что IP назначения принадлежит Discord.
+- Для строгого Discord-only UDP потребуется актуальный список Discord IPv4/CIDR и правила ACL по адресам. Список нужно поддерживать в актуальном состоянии.
+- `-u` отключает запрос логина и пароля. При открытом для всех UFW-порте это публичный прокси.
+- Следи за исходящим трафиком, логами, количеством соединений и нагрузкой.
+- Для ограничения доступа используй UFW allowlist по исходным IP и соответствующие client-IP ограничения в 3proxy.
+- Не считай успешный TCP-тест доказательством работы UDP/Voice. Проверяй звонок и Go Live отдельно.
+
+## Официальная документация
+
+- 3proxy configuration: https://3proxy.org/doc/man5/3proxy.cfg.5.html
+- 3proxy SOCKS service: https://3proxy.org/doc/man8/socks.8.html
+- 3proxy source: https://github.com/3proxy/3proxy
