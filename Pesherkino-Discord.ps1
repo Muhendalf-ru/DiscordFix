@@ -70,6 +70,7 @@ $DrouteLocalDir = Join-Path $env:LOCALAPPDATA "Pesherkino\Droute"
 $EngineConfigDir = Join-Path $env:LOCALAPPDATA "Pesherkino\DiscordFix"
 $EngineConfigFile = Join-Path $EngineConfigDir "engine.json"
 $script:Engine = "drover"
+$script:InstalledEngineState = "Unknown"
 $script:DrouteProxySnapshot = $null
 $script:DrouteProxyCandidates = @()
 $script:ManualDrouteProxyHost = $null
@@ -163,7 +164,12 @@ function Show-Header {
     Write-Host "PESHERKINO " -NoNewline -ForegroundColor White
     Write-Accent "FIX"
     Write-Host "Работаем ради вас" -ForegroundColor Gray
-    $engineLabel = if($script:Engine -eq "droute"){"Droute · SOCKS5"}else{"Drover · HTTP"}
+    $engineLabel = switch ($script:InstalledEngineState) {
+        "Checking" { "Проверка..." }
+        "NotInstalled" { "Не установлено" }
+        "Partial" { "Не определено · требуется проверка" }
+        default { if($script:Engine -eq "droute"){"Droute · SOCKS5"}else{"Drover · HTTP"} }
+    }
     Write-Host ("Ядро Discord Fix: " + $engineLabel) -ForegroundColor DarkCyan
     Write-Host ("─" * (Get-TuiWidth)) -ForegroundColor DarkGray
     Write-Host ""
@@ -1361,12 +1367,15 @@ function Deploy-Droute {
 }
 
 function Test-InstalledDiscordEngine {
+    param([switch]$Startup)
+    if ($Startup) { $script:InstalledEngineState = "Checking" }
     Show-Header
     Write-C "Проверяю файлы установленного ядра Discord..." Cyan
 
     $dirs = @(Get-ActiveDiscordDirs)
     if ($dirs.Count -eq 0) {
-        Write-C "Discord не найден. Настройка ядра не изменена." Yellow
+        $script:InstalledEngineState = "NotInstalled"
+        Write-C "Discord не найден: ядро Discord Fix не установлено. Настройка ядра не изменена." Yellow
         return
     }
 
@@ -1416,15 +1425,22 @@ function Test-InstalledDiscordEngine {
     foreach ($dir in $droverDirs) { Write-C ("[Drover] " + $dir) Green }
     foreach ($dir in $partialDirs) { Write-C ("[Неоднозначно] " + $dir) Yellow }
 
+    if ($drouteDirs.Count -eq 0 -and $droverDirs.Count -eq 0 -and $partialDirs.Count -eq 0) {
+        $script:InstalledEngineState = "NotInstalled"
+        Write-C "Ядро Discord Fix не установлено. Можно выбрать «Настроить подключение» в главном меню." Yellow
+        return
+    }
+
     if ($partialDirs.Count -gt 0 -or
-        ($drouteDirs.Count -gt 0 -and $droverDirs.Count -gt 0) -or
-        ($drouteDirs.Count -eq 0 -and $droverDirs.Count -eq 0)) {
+        ($drouteDirs.Count -gt 0 -and $droverDirs.Count -gt 0)) {
+        $script:InstalledEngineState = "Partial"
         Write-C "Не удалось однозначно определить одно установленное ядро. Настройка не изменена." Yellow
         Write-C "Проверьте установку или сохраните диагностический отчёт для поддержки." Gray
         return
     }
 
     $detected = if ($drouteDirs.Count -gt 0) { "droute" } else { "drover" }
+    $script:InstalledEngineState = "Installed"
     $previous = $script:Engine
     if ($previous -ne $detected) {
         Save-DiscordEngine -Engine $detected
@@ -3370,6 +3386,9 @@ function Show-Menu {
 }
 
 try {
+    if ($Action -eq "Menu") {
+        Test-InstalledDiscordEngine -Startup
+    }
     switch ($Action) {
         "Install" { Deploy-Drover -Mode Install | Out-Null }
         "InstallDiscord" { Install-DiscordAndDrover }
