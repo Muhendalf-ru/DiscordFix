@@ -1372,7 +1372,39 @@ function Test-InstalledDiscordEngine {
     Show-Header
     Write-C "Проверяю файлы установленного ядра Discord..." Cyan
 
-    $dirs = @(Get-ActiveDiscordDirs)
+    # Discord keeps several app-* versions during updates. Inspect only the
+    # numerically newest app folder in each installation root so stale files
+    # from an older version cannot affect engine detection.
+    $allDirs = @(Get-ActiveDiscordDirs)
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $appGroups = @{}
+    foreach ($dir in $allDirs) {
+        $leaf = Split-Path -Leaf $dir
+        if ($leaf -match '^app-(\d+(?:\.\d+)+)$') {
+            $root = Split-Path -Parent $dir
+            if (-not $appGroups.ContainsKey($root)) {
+                $appGroups[$root] = New-Object System.Collections.Generic.List[object]
+            }
+            try {
+                $version = [version]$Matches[1]
+                $appGroups[$root].Add([pscustomobject]@{ Path=$dir; Version=$version })
+            } catch {
+                Write-C ("[!] Пропускаю папку с некорректной версией: " + $dir) Yellow
+            }
+        }
+        else {
+            Add-UniquePath -List $dirs -Path $dir
+        }
+    }
+
+    foreach ($root in $appGroups.Keys) {
+        $latest = $appGroups[$root] | Sort-Object Version -Descending | Select-Object -First 1
+        if ($latest) {
+            Add-UniquePath -List $dirs -Path $latest.Path
+            Write-C ("[*] Проверяю актуальную версию Discord: app-{0}" -f $latest.Version) Gray
+        }
+    }
+
     if ($dirs.Count -eq 0) {
         $script:InstalledEngineState = "NotInstalled"
         Write-C "Discord не найден: ядро Discord Fix не установлено. Настройка ядра не изменена." Yellow
@@ -1405,17 +1437,20 @@ function Test-InstalledDiscordEngine {
         $isDroute = $hasDrouteDll -and $hasWeaveDll
         $isDrover = $hasDroverPacket -or $hasOwnedDroverIni
 
-        if ($isDroute -and $isDrover) {
-            $partialDirs.Add("$dir (обнаружены признаки обоих ядер)")
-        }
-        elseif ($isDroute) {
+        # A complete Droute installation is authoritative in the current app
+        # folder. Drover markers can remain after an interrupted engine switch;
+        # they must not make a healthy Droute install look ambiguous.
+        if ($isDroute) {
             $drouteDirs.Add($dir)
+            if ($isDrover) {
+                Write-C ("[!] В актуальной папке найдены устаревшие маркеры Drover; приоритет у полного набора Droute: {0}" -f $dir) Yellow
+            }
         }
         elseif ($isDrover) {
             $droverDirs.Add($dir)
         }
         elseif ($hasDrouteDll -or $hasWeaveDll -or
-            (Test-Path -LiteralPath (Join-Path $dir "drover.ini") -PathType Leaf) -or
+            (Test-Path -LiteralPath $iniPath -PathType Leaf) -or
             $hasDroverPacket) {
             $partialDirs.Add($dir)
         }
