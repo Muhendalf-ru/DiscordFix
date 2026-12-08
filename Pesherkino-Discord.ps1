@@ -1154,18 +1154,30 @@ function Remove-DroverArtifacts {
     param([string[]]$Dirs)
     foreach($dir in $Dirs) {
         $iniPath=Join-Path $dir "drover.ini"
-        if(-not (Test-Path -LiteralPath $iniPath -PathType Leaf)){continue}
-        $owned=$false
-        try {
-            $ini=Get-Content -LiteralPath $iniPath -Raw
-            foreach($hostName in @($ProxyServers)+@($ProxyFallbackIps)) {
-                if($ini -match [regex]::Escape($hostName)){ $owned=$true; break }
-            }
-        } catch {}
-        if(-not $owned){continue}
-        foreach($name in @("drover.ini","version.dll","drover-packet.bin")) {
-            Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue
+        $packetPath=Join-Path $dir "drover-packet.bin"
+
+        # drover-packet.bin is a Drover-specific companion marker. It lets
+        # cleanup recover from a partially removed install where drover.ini
+        # is already missing. A lone version.dll is deliberately not enough:
+        # other Discord mods can use that filename too.
+        $owned=Test-Path -LiteralPath $packetPath -PathType Leaf
+        if(-not $owned -and (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
+            try {
+                $ini=Get-Content -LiteralPath $iniPath -Raw -ErrorAction Stop
+                foreach($hostName in @($ProxyServers)+@($ProxyFallbackIps)) {
+                    if($ini -match [regex]::Escape($hostName)){ $owned=$true; break }
+                }
+            } catch {}
         }
+        if(-not $owned){continue}
+
+        foreach($name in @("drover.ini","version.dll","drover-packet.bin")) {
+            $file=Join-Path $dir $name
+            if(Test-Path -LiteralPath $file -PathType Leaf) {
+                Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            }
+        }
+        Write-C ("[OK] Компоненты Drover удалены: {0}" -f $dir) Green
     }
 }
 
@@ -1541,6 +1553,11 @@ function Uninstall-PesherkinoDiscord {
 
         $remainingDrover=@(
             foreach($dir in @(Get-DiscordDirs)) {
+                $packetPath=Join-Path $dir "drover-packet.bin"
+                if(Test-Path -LiteralPath $packetPath -PathType Leaf) {
+                    $packetPath
+                    continue
+                }
                 $iniPath=Join-Path $dir "drover.ini"
                 if(-not (Test-Path -LiteralPath $iniPath -PathType Leaf)){continue}
                 try {
