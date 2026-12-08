@@ -1,5 +1,5 @@
 $Action = "Menu"
-$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect")
+$AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect","EngineCheck")
 
 if ($args.Count -gt 0) {
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -1358,6 +1358,92 @@ function Deploy-Droute {
         Show-ActionError $_.Exception.Message "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
         return $false
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-InstalledDiscordEngine {
+    Show-Header
+    Write-C "Проверяю файлы установленного ядра Discord..." Cyan
+
+    $dirs = @(Get-ActiveDiscordDirs)
+    if ($dirs.Count -eq 0) {
+        Write-C "Discord не найден. Настройка ядра не изменена." Yellow
+        return
+    }
+
+    $drouteDirs = New-Object System.Collections.Generic.List[string]
+    $droverDirs = New-Object System.Collections.Generic.List[string]
+    $partialDirs = New-Object System.Collections.Generic.List[string]
+
+    foreach ($dir in $dirs) {
+        $hasDrouteDll = Test-Path -LiteralPath (Join-Path $dir "droute.dll") -PathType Leaf
+        $hasWeaveDll = Test-Path -LiteralPath (Join-Path $dir "weave_proxy.dll") -PathType Leaf
+        $hasDroverPacket = Test-Path -LiteralPath (Join-Path $dir "drover-packet.bin") -PathType Leaf
+        $iniPath = Join-Path $dir "drover.ini"
+        $hasOwnedDroverIni = $false
+
+        if (Test-Path -LiteralPath $iniPath -PathType Leaf) {
+            try {
+                $ini = Get-Content -LiteralPath $iniPath -Raw -ErrorAction Stop
+                foreach ($hostName in (@($ProxyServers) + @($ProxyFallbackIps))) {
+                    if ($ini -match [regex]::Escape($hostName)) {
+                        $hasOwnedDroverIni = $true
+                        break
+                    }
+                }
+            } catch {}
+        }
+
+        $isDroute = $hasDrouteDll -and $hasWeaveDll
+        $isDrover = $hasDroverPacket -or $hasOwnedDroverIni
+
+        if ($isDroute -and $isDrover) {
+            $partialDirs.Add("$dir (обнаружены признаки обоих ядер)")
+        }
+        elseif ($isDroute) {
+            $drouteDirs.Add($dir)
+        }
+        elseif ($isDrover) {
+            $droverDirs.Add($dir)
+        }
+        elseif ($hasDrouteDll -or $hasWeaveDll -or
+            (Test-Path -LiteralPath (Join-Path $dir "drover.ini") -PathType Leaf) -or
+            $hasDroverPacket) {
+            $partialDirs.Add($dir)
+        }
+    }
+
+    foreach ($dir in $drouteDirs) { Write-C ("[Droute] " + $dir) Green }
+    foreach ($dir in $droverDirs) { Write-C ("[Drover] " + $dir) Green }
+    foreach ($dir in $partialDirs) { Write-C ("[Неоднозначно] " + $dir) Yellow }
+
+    if ($partialDirs.Count -gt 0 -or
+        ($drouteDirs.Count -gt 0 -and $droverDirs.Count -gt 0) -or
+        ($drouteDirs.Count -eq 0 -and $droverDirs.Count -eq 0)) {
+        Write-C "Не удалось однозначно определить одно установленное ядро. Настройка не изменена." Yellow
+        Write-C "Проверьте установку или сохраните диагностический отчёт для поддержки." Gray
+        return
+    }
+
+    $detected = if ($drouteDirs.Count -gt 0) { "droute" } else { "drover" }
+    $previous = $script:Engine
+    if ($previous -ne $detected) {
+        Save-DiscordEngine -Engine $detected
+        if ($detected -eq "droute") {
+            $script:ProxyHost = $DrouteProxyServers[0]
+            $script:ProxyUri = "socks5://" + $script:ProxyHost + ":" + $DrouteProxyPort
+        }
+        else {
+            $script:ProxyHost = $ProxyServers[0]
+            $script:ProxyUri = "http://" + $script:ProxyHost + ":" + $ProxyPort
+        }
+        Write-C ("[OK] Настройка исправлена: {0} → {1}." -f $previous.ToUpperInvariant(),$detected.ToUpperInvariant()) Green
+    }
+    else {
+        Write-C ("[OK] Обнаружено установленное ядро: " + $detected.ToUpperInvariant() + ". Настройка уже корректна.") Green
+    }
+
+    Show-Header
+    Write-C ("Текущее ядро Discord Fix: " + $(if ($detected -eq "droute") { "Droute · SOCKS5" } else { "Drover · HTTP" })) Green
 }
 
 function Select-DiscordEngine {
@@ -3063,6 +3149,7 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "4"; Label = "Сохранить отчёт"; Hint = "Для обращения в поддержку"; Action = "Report" },
         [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
         [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover / Droute"; Action = "EngineSelect" },
+        [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить по файлам и исправить header"; Action = "EngineCheck" },
         [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help" },
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
         [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
@@ -3200,6 +3287,7 @@ function Invoke-MenuAction {
         "TelegramDisable" { Disable-TelegramWebFix }
         "ProxySelect" { Select-ProxyServer }
         "EngineSelect" { Select-DiscordEngine }
+        "EngineCheck" { Test-InstalledDiscordEngine }
         "Uninstall" { Uninstall-PesherkinoDiscord }
     }
 }
@@ -3299,6 +3387,7 @@ try {
         "TelegramDisable" { Disable-TelegramWebFix }
         "ProxySelect" { Select-ProxyServer }
         "EngineSelect" { Select-DiscordEngine }
+        "EngineCheck" { Test-InstalledDiscordEngine }
         default { Show-Menu }
     }
 }
