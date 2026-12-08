@@ -1209,6 +1209,7 @@ function Deploy-Droute {
     }
     if($dirs.Count -eq 0){throw "Не удалось найти папку Discord после установки."}
 
+    $null = Invoke-NetherusDnsRepair
     Write-InstallStage 1 5 "Проверка SOCKS5 endpoint"
     $network=Get-DrouteProxySnapshot -Refresh
     if(-not $network.SelectedHost) {
