@@ -1210,10 +1210,18 @@ function Remove-DrouteInstallation {
             # некоторые версии установщика считают это ошибкой.
             if(-not $hasDrouteInRoot){continue}
 
-            & $installer --uninstall --path $root
-            $exitCode=$LASTEXITCODE
-            if($exitCode -ne 0) {
-                Write-C ("[!] Штатное удаление Droute из {0} завершилось с кодом {1}. Проверяю и очищаю остатки." -f $root,$exitCode) Yellow
+            try {
+                $nativeArgs=@('--uninstall','--path',[string]$root)
+                $argumentLine=($nativeArgs | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' '
+                $process=Start-Process -FilePath $installer -ArgumentList $argumentLine -Wait -PassThru -NoNewWindow -ErrorAction Stop
+                if($null -eq $process) {
+                    Write-C ("[!] Не удалось получить результат штатного удаления Droute из {0}. Перехожу к очистке подтверждённых файлов." -f $root) Yellow
+                }
+                elseif([int]$process.ExitCode -ne 0) {
+                    Write-C ("[!] Штатное удаление Droute из {0} завершилось с кодом {1}. Проверяю и очищаю остатки." -f $root,[int]$process.ExitCode) Yellow
+                }
+            } catch {
+                Write-C ("[!] Штатное удаление Droute из {0} не выполнено: {1}. Перехожу к очистке подтверждённых файлов." -f $root,$_.Exception.Message) Yellow
             }
         }
     }
@@ -1486,23 +1494,71 @@ function Deploy-Drover {
 
 function Uninstall-PesherkinoDiscord {
     Show-Header
-    Write-C "Будут удалены компоненты и настройки обоих поддерживаемых ядер." Yellow
-    Write-C "Приложение Discord останется установленным." White
+    Write-C "Будут удалены компоненты и настройки Drover и Droute." Yellow
+    Write-C "Сам Discord останется установленным." White
     if((Read-Host "Для подтверждения введите ДА") -ine "ДА") {
         Write-C "Удаление отменено." Gray
         return
     }
+
     $dirs=@(Get-DiscordDirs)
-    if($dirs.Count -eq 0){Write-C "Discord не найден." Yellow;return}
+    if($dirs.Count -eq 0){Write-C "Папки Discord не найдены. Удалять нечего." Yellow;return}
     Stop-Discord
+
     try {
         $roots=@(Get-DiscordBaseDirs | Select-Object -Unique)
+
+        # Remove both engines regardless of the currently selected engine.
+        # Droute is detected by its companion DLLs; Drover by its own ini
+        # containing one of this installer's configured proxy endpoints.
+        Write-C "[1/4] Удаление компонентов Droute..." Cyan
         Remove-DrouteInstallation -Roots $roots | Out-Null
+
+        Write-C "[2/4] Удаление компонентов Drover..." Cyan
         Remove-DroverArtifacts -Dirs $dirs
-        if(Test-Path -LiteralPath $LocalDir){Remove-Item -LiteralPath $LocalDir -Recurse -Force -ErrorAction SilentlyContinue}
-        Write-C "[OK] Компоненты Pesherkino Discord удалены. Сам Discord не затронут." Green
+
+        # Remove only Pesherkino-owned local installer/configuration folders.
+        Write-C "[3/4] Удаление локальных настроек Pesherkino..." Cyan
+        foreach($localPath in @($LocalDir,$DrouteLocalDir,$EngineConfigDir)) {
+            if(Test-Path -LiteralPath $localPath -PathType Container) {
+                Remove-Item -LiteralPath $localPath -Recurse -Force -ErrorAction Stop
+            }
+        }
+        $script:Engine="drover"
+
+        # Verify that neither supported engine remains in the Discord folders.
+        $remainingDroute=@(
+            foreach($dir in @(Get-DiscordDirs)) {
+                foreach($name in @("droute.dll","weave_proxy.dll")) {
+                    $file=Join-Path $dir $name
+                    if(Test-Path -LiteralPath $file -PathType Leaf){$file}
+                }
+            }
+        )
+        if($remainingDroute.Count -gt 0) {
+            throw ("Остались компоненты Droute: " + ($remainingDroute -join ", "))
+        }
+
+        $remainingDrover=@(
+            foreach($dir in @(Get-DiscordDirs)) {
+                $iniPath=Join-Path $dir "drover.ini"
+                if(-not (Test-Path -LiteralPath $iniPath -PathType Leaf)){continue}
+                try {
+                    $ini=Get-Content -LiteralPath $iniPath -Raw -ErrorAction Stop
+                    foreach($hostName in @($ProxyServers)+@($ProxyFallbackIps)) {
+                        if($ini -match [regex]::Escape($hostName)){$iniPath;break}
+                    }
+                } catch {}
+            }
+        )
+        if($remainingDrover.Count -gt 0) {
+            throw ("Остались настройки Drover: " + ($remainingDrover -join ", "))
+        }
+
+        Write-C "[4/4] Проверка завершена." Green
+        Write-C "[OK] Подключение Pesherkino удалено (Drover и Droute). Сам Discord не затронут." Green
     } catch {
-        Show-ActionError $_.Exception.Message "Проверьте, что Discord закрыт, затем повторите удаление."
+        Show-ActionError $_.Exception.Message "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
     }
 }
 function Get-ActiveDiscordDirs {
