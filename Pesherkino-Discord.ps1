@@ -1307,8 +1307,19 @@ function Deploy-Droute {
 
         Write-InstallStage 4 5 "Установка Droute в Discord"
         foreach($root in $roots) {
-            & $localInstaller --install --path $root --host $network.SelectedHost --port $DrouteProxyPort
-            if($LASTEXITCODE -ne 0){throw "Установка Droute завершилась с кодом $LASTEXITCODE для $root."}
+            # Start-Process returns the actual process exit code reliably in both
+            # Windows PowerShell 5.1 and PowerShell 7. A stale/null LASTEXITCODE
+            # must not turn a successful Droute installation into a false error.
+            $nativeArgs=@('--install','--path',[string]$root,'--host',[string]$network.SelectedHost,'--port',[string]$DrouteProxyPort)
+            $argumentLine=($nativeArgs | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' '
+            $process=Start-Process -FilePath $localInstaller -ArgumentList $argumentLine -Wait -PassThru -NoNewWindow -ErrorAction Stop
+            if($null -eq $process) {
+                throw "Не удалось получить результат запуска установщика Droute для $root."
+            }
+            $exitCode=[int]$process.ExitCode
+            if($exitCode -ne 0) {
+                throw "Установка Droute завершилась с кодом $exitCode для $root."
+            }
         }
         # Droute also uses version.dll. Keep the Droute file set in active folders,
         # but remove stale Drover files from old app-* folders.
