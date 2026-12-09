@@ -2338,6 +2338,15 @@ function Save-DiagnosticReport {
         $lines.Add(""); $lines.Add("Подробные ошибки PowerShell:")
         if ($script:DiagnosticErrors.Count -eq 0) { $lines.Add("Зафиксированных исключений нет.") }
         foreach ($errorEntry in $script:DiagnosticErrors) { $lines.Add($errorEntry); $lines.Add("") }
+        $lines.Add(""); $lines.Add("Последние ошибки PowerShell (до 20):")
+        $recentErrors = @($global:Error | Select-Object -First 20)
+        if ($recentErrors.Count -eq 0) { $lines.Add("История ошибок PowerShell пуста.") }
+        foreach ($record in $recentErrors) {
+            $lines.Add("----")
+            $lines.Add((Protect-ReportText $record.Exception.ToString()))
+            if ($record.InvocationInfo -and $record.InvocationInfo.PositionMessage) { $lines.Add((Protect-ReportText $record.InvocationInfo.PositionMessage)) }
+            if ($record.ScriptStackTrace) { $lines.Add((Protect-ReportText $record.ScriptStackTrace)) }
+        }
         $lines.Add(""); $lines.Add("События этой сессии:")
         foreach ($event in $script:SessionEvents) { $lines.Add((Protect-ReportText $event)) }
         [IO.File]::WriteAllLines($path,$lines.ToArray(),(New-Object Text.UTF8Encoding($true)))
