@@ -732,11 +732,20 @@ function Install-DiscordApplication {
         $setup = Join-Path $work "DiscordSetup.exe"
         Write-InstallStage 1 7 "Скачивание Discord"
         $proxyCheck = Get-ProxySnapshot -Refresh
+        $activeProxyPort = if ($script:Engine -eq "droute") { $DrouteProxyPort } else { $ProxyPort }
         if ($proxyCheck.SelectedHost) {
-            Write-C ("[*] Выбран прокси " + $proxyCheck.SelectedHost + ":" + $ProxyPort + " (" + $proxyCheck.SelectedLatencyMs + " мс).") Cyan
+            Write-C ("[*] Выбран прокси " + $proxyCheck.SelectedHost + ":" + $activeProxyPort + " (" + $proxyCheck.SelectedLatencyMs + " мс).") Cyan
         }
-        else { Write-C "[!] Оба прокси недоступны для Discord. Попробую прямую загрузку официального установщика." Yellow }
-        Write-C "[*] Скачиваю оригинальный Discord Stable через Pesherkino proxy..." Cyan
+        else {
+            $proxyType = if ($script:Engine -eq "droute") { "SOCKS5 endpoint" } else { "HTTP proxy" }
+            Write-C ("[!] Нет доступного " + $proxyType + ". Проверю возможность прямой загрузки официального установщика.") Yellow
+        }
+        if ($script:Engine -eq "droute") {
+            Write-C "[*] Загружаю официальный Discord Stable напрямую; Droute будет установлен после загрузки." Cyan
+        }
+        else {
+            Write-C "[*] Скачиваю оригинальный Discord Stable через Pesherkino proxy..." Cyan
+        }
         if($script:Engine -eq "droute") {
             Write-C "[*] SOCKS5 используется ядром Droute после установки Discord; установщик загружаю напрямую." Cyan
             Receive-DiscordInstaller -OutFile $setup
@@ -779,7 +788,7 @@ function Install-DiscordApplication {
         if ($stableDirs.Count -eq 0) { throw "Установщик завершился, но Discord.exe не найден. Проверьте окно и лог установки." }
 
         Stop-Discord
-        Write-C "[OK] Discord Stable установлен. Далее устанавливаю Drover." Green
+        Write-C ("[OK] Discord Stable установлен. Далее устанавливаю ядро " + $script:Engine.ToUpperInvariant() + ".") Green
         return $true
     }
     catch {
