@@ -2381,17 +2381,18 @@ function Show-Status {
             $gateway = [pscustomobject]@{Success=$false;StatusCode=0;StatusLine=$reason}
             $api = [pscustomobject]@{Success=$false;StatusCode=0;Detail=$reason}
         }
-        $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="Загрузка установщика выполняется напрямую; проверка SOCKS5 клиента пройдена"}
+        $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="В режиме Droute загрузка выполняется напрямую; отдельный тест CDN не выполнялся"}
     } else {
         $gateway = Test-ProxyConnect -TargetHost "gateway.discord.gg"
         $api = Test-DiscordWebRequest -Uri "https://discord.com/api/v10/gateway"
         $download = Test-DiscordWebRequest -Uri $DiscordDownloadUrl -Method Head
     }
+    $apiDetail = if ($script:Engine -eq "droute") { $api.StatusLine } else { $api.Detail }
     $script:LastDiagnostic = @(
         [pscustomobject]@{ Name = "Прокси → discord.com"; Good = $network.Discord.Success; Code = $network.Discord.StatusCode; Detail = $network.Discord.StatusLine },
         [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = $(if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }); Detail = $(if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" }) },
         [pscustomobject]@{ Name = "Gateway · CONNECT"; Good = $gateway.Success; Code = $gateway.StatusCode; Detail = $gateway.StatusLine },
-        [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $api.Detail },
+        [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $apiDetail },
         [pscustomobject]@{ Name = "Установщик · HTTPS и CDN"; Good = $download.Success; Code = $download.StatusCode; Detail = $download.Detail }
     )
     Write-Host ""
@@ -2944,7 +2945,7 @@ function Show-Help {
     Write-C "Помощь и поддержка" Cyan
     Write-C "1. Discord отсутствует — выберите «Установить Discord»." White
     Write-C "2. Перестал работать после обновления — «Восстановить подключение»." White
-    Write-C "3. Проблемы со входом — «Проверить соединение», затем «Сохранить отчёт»." White
+    Write-C "3. Проблемы со входом — «Проверить соединение», затем «Выгрузить логи для поддержки»." White
     Write-C "Вход выполняется в Discord: пароль и 2FA либо QR-код с телефона." Gray
     Write-C "Для Happ TUN и Zapret откройте «Совместимость с Happ / Zapret»." Yellow
     Write-C "Telegram Web: 9 включает фикс, T/10 показывает статус, D/11 отключает его." White
@@ -2958,8 +2959,9 @@ function Show-About {
     Write-C "Новости: https://t.me/pesherkinonews" White
     Write-C "Сайт: https://cabinet.netherus.com" White
     Write-C "Поддержка: https://t.me/pesherkino_support" White
-    Write-C "Подключение Discord использует Discord Drover." Gray
-    Write-C "Оригинальный проект: https://github.com/hdrover/discord-drover" Gray
+    Write-C "Подключение Discord Fix поддерживает ядра Drover (HTTP) и Droute (SOCKS5)." Gray
+    Write-C "Drover: https://github.com/hdrover/discord-drover" Gray
+    Write-C "Droute: https://github.com/snowluwu/droute" Gray
     Write-C "Telegram Web Fix: https://github.com/frdlss-prog/telegram-web-fix" Gray
 }
 
