@@ -122,7 +122,8 @@ function Protect-ReportText {
     }
     $Text = $Text -replace '(?i)(https?://)[^/\s@]+@', '$1[credentials]@'
     $Text = $Text -replace '(?im)((?:authorization|cookie)\s*[=:]\s*)[^\r\n]+', '$1[hidden]'
-    return ($Text -replace '(?i)((?:token|password)\s*[=:]\s*)[^\s;]+', '$1[hidden]')
+    $Text = $Text -replace '(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*', '$1[hidden]'
+    return ($Text -replace '(?i)((?:token|password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret)\s*[=:]\s*)[^\s;]+', '$1[hidden]')
 }
 
 function Write-Accent {
@@ -711,7 +712,7 @@ function Install-DiscordApplication {
         return $true
     }
     catch {
-        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
+        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
         return $false
     }
     finally {
@@ -756,7 +757,7 @@ function Install-DiscordAndDrover {
     if (Install-DiscordApplication) {
         if (Deploy-Drover -Mode Install -ContinueInstallation) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
     }
 }
@@ -1458,7 +1459,7 @@ function Deploy-Droute {
         Write-C "UDP ASSOCIATE согласован; фактическую передачу голосового UDP нужно отдельно проверить тестовым звонком." Gray
         return $true
     } catch {
-        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
+        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
         return $false
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1650,10 +1651,12 @@ function Deploy-Drover {
     }
 
     if ($dirs.Count -eq 0) {
+        Add-DiagnosticError -Message "Discord Stable / PTB / Canary не найден. Проверены стандартные пути, реестр Windows и Discord URI registration." -Context "Установка или восстановление не может продолжиться"
         Write-Host ""
         Write-C "[ERROR] Discord Stable / PTB / Canary не найден." Red
         Write-C "Проверены стандартные пути, реестр Windows и Discord URI registration." DarkGray
         Write-C "Выберите «Установить Discord» в меню." Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Discord не найден" | Out-Null }
         return $false
     }
 
@@ -1726,7 +1729,7 @@ function Deploy-Drover {
         Write-C "Откройте Discord обычным способом или основным действием в меню." White
         if ($newDiscord) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
         return $true
     }
@@ -1811,7 +1814,7 @@ function Uninstall-PesherkinoDiscord {
         Write-C "[4/4] Проверка завершена." Green
         Write-C "[OK] Подключение Pesherkino удалено (Drover и Droute). Сам Discord не затронут." Green
     } catch {
-        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
+        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
     }
 }
 function Get-ActiveDiscordDirs {
@@ -2030,12 +2033,16 @@ function Invoke-NetherusDnsRepair {
         $selectedAdapter = $routeCandidates | Sort-Object Metric | Select-Object -First 1 -ExpandProperty Adapter
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: выбор интерфейса"
         Write-C ("[DNS] Не удалось определить физический интерфейс с маршрутом в интернет: " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: выбор интерфейса" | Out-Null }
         return $false
     }
 
     if (-not $selectedAdapter) {
+        Add-DiagnosticError -Message "Не найден активный физический интерфейс с IPv4-маршрутом по умолчанию."
         Write-C "[DNS] Не найден активный физический интерфейс с IPv4-маршрутом по умолчанию. Виртуальные интерфейсы не трогаю." Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Не найден физический сетевой интерфейс" | Out-Null }
         return $false
     }
 
@@ -2047,7 +2054,9 @@ function Invoke-NetherusDnsRepair {
         $originalServers = @($dnsInfo.ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: чтение DNS интерфейса"
         Write-C ("[DNS] Не удалось прочитать исходные DNS интерфейса " + $interfaceAlias + ": " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: чтение DNS интерфейса" | Out-Null }
         return $false
     }
 
@@ -2068,7 +2077,9 @@ function Invoke-NetherusDnsRepair {
         }
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: резервное копирование"
         Write-C ("[DNS] Не удалось сохранить резервную копию DNS: " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: резервное копирование" | Out-Null }
         return $false
     }
 
@@ -2100,10 +2111,14 @@ function Invoke-NetherusDnsRepair {
             Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ResetServerAddresses -ErrorAction Stop
         }
         Clear-DnsClientCache
+        Add-DiagnosticError -Message "Контрольная проверка DNS после изменения не пройдена; исходные настройки восстановлены."
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Контрольная проверка DNS не пройдена" | Out-Null }
         return $false
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: изменение DNS"
         Write-C ("[DNS] Не удалось изменить DNS. Возможно, нужны права администратора: " + $_.Exception.Message) Red
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: изменение DNS" | Out-Null }
         try {
             if ($originalServers.Count -gt 0) {
                 Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses $originalServers -ErrorAction Stop
@@ -2759,7 +2774,7 @@ function Show-Compatibility {
                 '3' { Restore-Compatibility }
                 default { continue }
             }
-        } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Настройки, копии и откат доступны в разделе совместимости." }
+        } catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Настройки, копии и откат доступны в разделе совместимости." }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -3199,7 +3214,7 @@ function Show-TelegramWebStatus {
         else { Write-C ("Исходная резервная копия пока не создана: " + $state.BackupPath) Gray }
         if ($state.HasLastBackup) { Write-C ("Копия hosts перед последним изменением: " + $state.LastBackupPath) Gray }
     }
-    catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
+    catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
 }
 
 function Disable-TelegramWebFix {
@@ -3228,7 +3243,7 @@ function Disable-TelegramWebFix {
         if ($message -match '(?i)user.?canceled|cancelled|отмен') {
             Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
         }
-        else { Show-ActionError $message -ErrorRecord $_ "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
+        else { "Show-ActionError -Message $message -ErrorRecord $_ -Advice "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
     }
 }
 
@@ -3430,7 +3445,7 @@ function Invoke-MenuAction {
         "Repair" { Deploy-Drover -Mode Repair | Out-Null }
         "Launch" { Show-Header; Start-DiscordForLogin }
         "Status" { Show-Status }
-        "Report" { Show-Header; Save-DiagnosticReport | Out-Null }
+        "Report" { Show-Header; Send-DiagnosticReport -Reason "Ручная выгрузка из меню" | Out-Null }
         "Help" { Show-Help }
         "About" { Show-About }
         "Compatibility" { Show-Compatibility }
@@ -3548,6 +3563,9 @@ try {
         "EngineCheck" { Test-InstalledDiscordEngine }
         default { Show-Menu }
     }
+}
+catch {
+    Show-ActionError -ErrorRecord $_ -Advice "Произошла непредвиденная ошибка. Подробный стек вызовов включён в архив диагностики."
 }
 finally {
     try {
