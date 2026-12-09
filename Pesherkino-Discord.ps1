@@ -235,7 +235,7 @@ function Send-DiagnosticReport {
 }
 
 function Show-ActionError {
-    param([string]$Message,[string]$Advice = "Повторите действие. Подробные логи автоматически отправлены для поддержки.",[object]$ErrorRecord)
+    param([string]$Message,[string]$Advice = "Повторите действие. Скрипт попытается загрузить подробный диагностический архив; при недоступности сервиса сохранит локальную копию.",[object]$ErrorRecord)
     if ($ErrorRecord) {
         Add-DiagnosticError -ErrorRecord $ErrorRecord -Context "Сбой операции PESHERKINO FIX"
         if ([string]::IsNullOrWhiteSpace($Message)) { $Message = [string]$ErrorRecord.Exception.Message }
@@ -712,7 +712,7 @@ function Install-DiscordApplication {
         return $true
     }
     catch {
-        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
         return $false
     }
     finally {
@@ -757,7 +757,7 @@ function Install-DiscordAndDrover {
     if (Install-DiscordApplication) {
         if (Deploy-Drover -Mode Install -ContinueInstallation) {
             try { Start-DiscordForLogin }
-            catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
     }
 }
@@ -1459,7 +1459,7 @@ function Deploy-Droute {
         Write-C "UDP ASSOCIATE согласован; фактическую передачу голосового UDP нужно отдельно проверить тестовым звонком." Gray
         return $true
     } catch {
-        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
         return $false
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1729,7 +1729,7 @@ function Deploy-Drover {
         Write-C "Откройте Discord обычным способом или основным действием в меню." White
         if ($newDiscord) {
             try { Start-DiscordForLogin }
-            catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
         return $true
     }
@@ -1814,7 +1814,7 @@ function Uninstall-PesherkinoDiscord {
         Write-C "[4/4] Проверка завершена." Green
         Write-C "[OK] Подключение Pesherkino удалено (Drover и Droute). Сам Discord не затронут." Green
     } catch {
-        "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
     }
 }
 function Get-ActiveDiscordDirs {
@@ -2774,7 +2774,7 @@ function Show-Compatibility {
                 '3' { Restore-Compatibility }
                 default { continue }
             }
-        } catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Настройки, копии и откат доступны в разделе совместимости." }
+        } catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Настройки, копии и откат доступны в разделе совместимости." }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -3214,7 +3214,7 @@ function Show-TelegramWebStatus {
         else { Write-C ("Исходная резервная копия пока не создана: " + $state.BackupPath) Gray }
         if ($state.HasLastBackup) { Write-C ("Копия hosts перед последним изменением: " + $state.LastBackupPath) Gray }
     }
-    catch { "Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
+    catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
 }
 
 function Disable-TelegramWebFix {
@@ -3243,7 +3243,7 @@ function Disable-TelegramWebFix {
         if ($message -match '(?i)user.?canceled|cancelled|отмен') {
             Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
         }
-        else { "Show-ActionError -Message $message -ErrorRecord $_ -Advice "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
+        else { Show-ActionError -Message $message -ErrorRecord $_ -Advice "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
     }
 }
 
