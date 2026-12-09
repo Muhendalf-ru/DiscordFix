@@ -2306,7 +2306,7 @@ function Show-Status {
     Write-C "Проверка Gateway подтверждает CONNECT, вход и голос проверяются в приложении." Gray
     if (@($script:LastDiagnostic | Where-Object { -not $_.Good }).Count -gt 0) {
         Write-C "Что сделать: проверьте интернет, доступ к прокси и его список разрешённых доменов." Yellow
-        Write-C "Для поддержки выберите «Сохранить отчёт»." Yellow
+        Write-C "Для поддержки выберите «Выгрузить логи для поддержки»." Yellow
     }
 }
 function Save-DiagnosticReport {
@@ -2325,7 +2325,10 @@ function Save-DiagnosticReport {
         $activePort = if($script:Engine -eq "droute"){$DrouteProxyPort}else{$ProxyPort}
         $lines.Add("Ядро: " + $script:Engine)
         $lines.Add("Прокси: " + $ProxyHost + ":" + $activePort)
-        $lines.Add("Discord: " + $snapshot.DiscordState + "; подключение: " + $snapshot.DroverState)
+        $lines.Add("Windows: " + (Protect-ReportText $snapshot.SystemState))
+        $lines.Add("Сеть/DNS: " + (Protect-ReportText $snapshot.NetworkState))
+        $lines.Add("Прокси: " + (Protect-ReportText $snapshot.ProxyState))
+        $lines.Add("Discord: " + $snapshot.DiscordState + "; Telegram Web: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState)
         foreach ($dir in $snapshot.Directories) { $lines.Add("Версия Discord: " + (Protect-ReportText $dir)) }
         $lines.Add(""); $lines.Add("Последняя диагностика:")
         if ($script:LastDiagnostic.Count -eq 0) { $lines.Add("Не выполнялась. Выберите «Проверить соединение» для подробностей.") }
