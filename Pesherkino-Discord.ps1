@@ -207,8 +207,13 @@ function Show-DiagnosticLocalFallback {
     Write-C ""
     Write-C "Логи собраны и сохранены на этом компьютере." Yellow
     Write-C ("Папка: " + $Folder) White
-    if ($ZipPath -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { Write-C ("Архив: " + $ZipPath) White }
-    Write-C "Отправьте ZIP-файл в @pesherkino_support — повторно собирать логи не нужно." Gray
+    if ($ZipPath -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        Write-C ("Архив: " + $ZipPath) White
+        Write-C "Отправьте ZIP-файл в @pesherkino_support — повторно собирать логи не нужно." Gray
+    }
+    else {
+        Write-C "Архив ZIP не создан. Отправьте TXT-отчёт из указанной папки в @pesherkino_support." Gray
+    }
     if ($Reason) { Write-C $Reason DarkGray }
 }
 
@@ -222,16 +227,16 @@ function Send-DiagnosticReport {
     }
     $zipPath = [IO.Path]::ChangeExtension($reportPath, ".zip")
     $reportFolder = Split-Path -Parent $reportPath
-    $cooldownUntil = Get-DiagnosticUploadCooldown
-    if ($cooldownUntil) {
-        $remaining = [Math]::Max(1,[int][Math]::Ceiling(($cooldownUntil - [DateTimeOffset]::Now).TotalMinutes))
-        Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $null -Reason ("Сервис временно ограничил загрузку. Повторная попытка будет доступна примерно через $remaining мин.")
-        return $null
-    }
     try {
         Compress-Archive -LiteralPath $reportPath -DestinationPath $zipPath -CompressionLevel Optimal -Force -ErrorAction Stop
         $zipInfo = Get-Item -LiteralPath $zipPath -ErrorAction Stop
         if ($zipInfo.Length -gt 4MB) { throw "Архив больше допустимых 4 МБ: $($zipInfo.Length) bytes." }
+        $cooldownUntil = Get-DiagnosticUploadCooldown
+        if ($cooldownUntil) {
+            $remaining = [Math]::Max(1,[int][Math]::Ceiling(($cooldownUntil - [DateTimeOffset]::Now).TotalMinutes))
+            Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Сервис временно ограничил загрузку. Повторная попытка будет доступна примерно через $remaining мин.")
+            return $null
+        }
         $boundary = "----PesherkinoFix" + [Guid]::NewGuid().ToString("N")
         $nl = ([char]13).ToString() + ([char]10).ToString()
         $fileBytes = [IO.File]::ReadAllBytes($zipPath)
@@ -3553,9 +3558,12 @@ function Show-FallbackMenu {
     while ($true) {
         Show-Header
         $snapshot = Get-MenuSnapshot
-        Write-C ("Прокси: " + $snapshot.ProxyState) $snapshot.ProxyColor
-        Write-C ("Discord: " + $snapshot.DiscordState + "; Telegram Web Fix: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState) White
-        Write-C ("Windows: " + $snapshot.SystemState + "; сеть/DNS: " + $snapshot.NetworkState) $snapshot.NetworkColor
+        Write-C ("● Прокси  " + $snapshot.ProxyState) $snapshot.ProxyColor
+        Write-C ("● Discord  " + $snapshot.DiscordState) $snapshot.DiscordColor
+        Write-C ("● Telegram Web  " + $snapshot.TelegramWebState) $snapshot.TelegramWebColor
+        Write-C ("● Подключение  " + $snapshot.DroverState) $snapshot.DroverColor
+        Write-C ("● Windows  " + $snapshot.SystemState) $snapshot.SystemColor
+        Write-C ("● Сеть / DNS  " + $snapshot.NetworkState) $snapshot.NetworkColor
         $items = @(Get-MenuItems $snapshot)
         $lastSection = ""
         foreach ($item in $items) {
@@ -3584,7 +3592,7 @@ function Show-Menu {
     $selected = 0
     try {
         $null = [Console]::KeyAvailable
-        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 29) { throw "Use text menu" }
+        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 34) { throw "Use text menu" }
     }
     catch { Show-FallbackMenu; return }
     $cursorVisible = $true
