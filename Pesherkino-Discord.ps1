@@ -175,19 +175,63 @@ function Add-DiagnosticError {
     if ($script:DiagnosticErrors.Count -gt 50) { $script:DiagnosticErrors.RemoveAt(0) }
 }
 
+function Get-DiagnosticUploadCooldownPath {
+    $root = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = [IO.Path]::GetTempPath() }
+    $root = Join-Path $root "Pesherkino"
+    return (Join-Path $root "diagnostics-upload-cooldown.txt")
+}
+
+function Get-DiagnosticUploadCooldown {
+    $path = Get-DiagnosticUploadCooldownPath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $until = [DateTimeOffset]::Parse((Get-Content -LiteralPath $path -Raw -ErrorAction Stop).Trim())
+        if ($until -gt [DateTimeOffset]::Now) { return $until }
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    } catch { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    return $null
+}
+
+function Set-DiagnosticUploadCooldown {
+    param([DateTimeOffset]$Until)
+    try {
+        $path = Get-DiagnosticUploadCooldownPath
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force -ErrorAction Stop
+        [IO.File]::WriteAllText($path,$Until.ToString("o"),(New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+function Show-DiagnosticLocalFallback {
+    param([string]$Folder,[string]$ZipPath,[string]$Reason)
+    Write-C ""
+    Write-C "Логи собраны и сохранены на этом компьютере." Yellow
+    Write-C ("Папка: " + $Folder) White
+    if ($ZipPath -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { Write-C ("Архив: " + $ZipPath) White }
+    Write-C "Отправьте ZIP-файл в @pesherkino_support — повторно собирать логи не нужно." Gray
+    if ($Reason) { Write-C $Reason DarkGray }
+}
+
 function Send-DiagnosticReport {
     param([string]$Reason = "Ручная выгрузка логов")
     Write-C ("Причина выгрузки: " + $Reason) DarkGray
     $reportPath = Save-DiagnosticReport
     if ([string]::IsNullOrWhiteSpace([string]$reportPath) -or -not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
-        Write-C "Не удалось подготовить файл диагностики. Локальная выгрузка не создана." Red
+        Write-C "Не удалось подготовить файл диагностики. Проверьте доступ к папке «Документы»." Red
         return $null
     }
     $zipPath = [IO.Path]::ChangeExtension($reportPath, ".zip")
+    $reportFolder = Split-Path -Parent $reportPath
+    $cooldownUntil = Get-DiagnosticUploadCooldown
+    if ($cooldownUntil) {
+        $remaining = [Math]::Max(1,[int][Math]::Ceiling(($cooldownUntil - [DateTimeOffset]::Now).TotalMinutes))
+        Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $null -Reason ("Сервис временно ограничил загрузку. Повторная попытка будет доступна примерно через $remaining мин.")
+        return $null
+    }
     try {
         Compress-Archive -LiteralPath $reportPath -DestinationPath $zipPath -CompressionLevel Optimal -Force -ErrorAction Stop
         $zipInfo = Get-Item -LiteralPath $zipPath -ErrorAction Stop
-        if ($zipInfo.Length -gt 4MB) { throw "Архив превышает лимит анонимной загрузки Beacon (4 МБ): $($zipInfo.Length) bytes." }
+        if ($zipInfo.Length -gt 4MB) { throw "Архив больше допустимых 4 МБ: $($zipInfo.Length) bytes." }
         $boundary = "----PesherkinoFix" + [Guid]::NewGuid().ToString("N")
         $nl = ([char]13).ToString() + ([char]10).ToString()
         $fileBytes = [IO.File]::ReadAllBytes($zipPath)
@@ -220,16 +264,37 @@ function Send-DiagnosticReport {
             } finally { $response.Dispose() }
         } finally { [Net.ServicePointManager]::SecurityProtocol = $oldTls }
         if (-not ($url.StartsWith("https://") -and $url.Contains(".beacon.host"))) { throw "Beacon вернул неожиданный ответ: $(Protect-ReportText $url)" }
-        Write-C "[OK] Диагностический архив загружен. Ссылка действует около 24 часов:" Green
+        Write-C ""
+        Write-C "[OK] Логи успешно загружены." Green
+        Write-C "Ссылка для поддержки (действует около 24 часов):" Gray
         Write-C $url White
-        Write-C "Отправьте ссылку в @pesherkino_support. Локальная копия: $zipPath" Gray
+        Write-C ("Локальная копия: " + $zipPath) DarkGray
+        Write-C "Отправьте ссылку в @pesherkino_support." Green
         return $url
     }
     catch {
+        $statusCode = 0
+        $retryAfter = $null
+        try {
+            if ($_.Exception.Response -is [Net.HttpWebResponse]) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+                $retryHeader = $_.Exception.Response.Headers["Retry-After"]
+                if ($retryHeader) {
+                    $seconds = 0
+                    if ([int]::TryParse($retryHeader,[ref]$seconds)) { $retryAfter = [DateTimeOffset]::Now.AddSeconds([Math]::Max(60,$seconds)) }
+                    else { $parsedDate = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse($retryHeader,[ref]$parsedDate)) { $retryAfter = $parsedDate } }
+                }
+            }
+        } catch { }
+        if ($statusCode -eq 429) {
+            if (-not $retryAfter -or $retryAfter -le [DateTimeOffset]::Now) { $retryAfter = [DateTimeOffset]::Now.AddHours(1) }
+            Set-DiagnosticUploadCooldown -Until $retryAfter
+            $minutes = [Math]::Max(1,[int][Math]::Ceiling(($retryAfter - [DateTimeOffset]::Now).TotalMinutes))
+            Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Достигнут лимит сервиса: до 5 загрузок в час с одного IP. Это не ошибка PESHERKINO FIX. Повторная попытка будет доступна примерно через $minutes мин.")
+            return $null
+        }
         Add-DiagnosticError -ErrorRecord $_ -Context "Ошибка загрузки архива на beacon.host"
-        Write-C ("[!] Не удалось загрузить логи: " + (Protect-ReportText $_.Exception.Message)) Red
-        Write-C ("Локальные файлы сохранены: " + $reportPath + " ; " + $zipPath) Yellow
-        Write-C "Отправьте ZIP вручную в @pesherkino_support." Yellow
+        Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Не удалось отправить архив в интернет: " + (Protect-ReportText $_.Exception.Message))
         return $null
     }
 }
