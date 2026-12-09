@@ -3447,17 +3447,17 @@ function Write-TuiStatus {
 function Get-MenuItems {
     param([object]$Snapshot)
     return @(
-        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction; Section = "ПОДКЛЮЧЕНИЕ" },
-        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал подключаться"; Action = "Repair"; Section = "ПОДКЛЮЧЕНИЕ" },
-        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Проверить прокси, Discord API и сеть"; Action = "Status"; Section = "ПОДКЛЮЧЕНИЕ" },
-        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДКЛЮЧЕНИЕ" },
+        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал подключаться"; Action = "Repair"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Проверить прокси, Discord API и сеть"; Action = "Status"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
         [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить доступные серверы"; Action = "ProxySelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover или Droute"; Action = "EngineSelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить конфигурацию автоматически"; Action = "EngineCheck"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Настройки, резервные копии и откат"; Action = "Compatibility"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
-        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение Discord Fix"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Найти рабочий IP и обновить hosts"; Action = "TelegramFix"; Section = "TELEGRAM WEB" },
         [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Проверить Telegram Web"; Hint = "Статус hosts и доступность IP"; Action = "TelegramStatus"; Section = "TELEGRAM WEB" },
         [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только добавленные скриптом записи"; Action = "TelegramDisable"; Section = "TELEGRAM WEB" },
