@@ -2314,6 +2314,7 @@ function Get-MenuSnapshot {
     $telegramWeb = Get-TelegramWebState
     $telegramWebState = if ($telegramWeb.IsActive) { "Установлен · активен" } else { "Не установлен" }
     $telegramWebColor = if ($telegramWeb.IsActive) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
+    $systemSummary = Get-SystemSummary
     $network = $script:ProxySnapshot
     if (-not $SkipNetwork) {
         try {
@@ -2335,10 +2336,10 @@ function Get-MenuSnapshot {
     }
     return [pscustomobject]@{
         ProxyState = $(if ($network) { $network.State } else { "Не проверен" })
-        SystemState = (Get-SystemSummary).Windows
-        SystemColor = (Get-SystemSummary).WindowsColor
-        NetworkState = (Get-SystemSummary).Network
-        NetworkColor = (Get-SystemSummary).NetworkColor
+        SystemState = $systemSummary.Windows
+        SystemColor = $systemSummary.WindowsColor
+        NetworkState = $systemSummary.Network
+        NetworkColor = $systemSummary.NetworkColor
         ProxyColor = $(if ($network) { $network.Color } else { [ConsoleColor]::Gray })
         DiscordState = $(if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" })
         DiscordColor = $(if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray })
@@ -2371,8 +2372,15 @@ function Show-Status {
     Write-C "Проверяю соединение. Это может занять около минуты." Cyan
     $network = Get-ProxySnapshot -Refresh
     if($script:Engine -eq "droute") {
-        $gateway = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "gateway.discord.gg" -TargetPort 443
-        $api = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "discord.com" -TargetPort 443
+        if (-not [string]::IsNullOrWhiteSpace([string]$network.SelectedHost)) {
+            $gateway = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "gateway.discord.gg" -TargetPort 443
+            $api = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "discord.com" -TargetPort 443
+        }
+        else {
+            $reason = "Нет доступного SOCKS5 endpoint; проверка через Droute пропущена."
+            $gateway = [pscustomobject]@{Success=$false;StatusCode=0;StatusLine=$reason}
+            $api = [pscustomobject]@{Success=$false;StatusCode=0;Detail=$reason}
+        }
         $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="Загрузка установщика выполняется напрямую; проверка SOCKS5 клиента пройдена"}
     } else {
         $gateway = Test-ProxyConnect -TargetHost "gateway.discord.gg"
@@ -3270,7 +3278,6 @@ foreach ($line in $lines) {
 if ($kept.Count -gt 0 -and $kept[$kept.Count - 1] -ne '') { $kept.Add('') }
 $kept.Add($marker)
 foreach ($domain in $payload.Domains) { $kept.Add(([string]$payload.Ip) + ' ' + [string]$domain) }
-foreach ($domain in $payload.Domains) { $kept.Add('::1 ' + [string]$domain) }
 [IO.File]::WriteAllLines($hostsPath, $kept.ToArray(), $encoding)
 try { & (Join-Path $env:SystemRoot 'System32\ipconfig.exe') /flushdns | Out-Null } catch {}
 '@
