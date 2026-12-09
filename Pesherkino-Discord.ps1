@@ -93,6 +93,8 @@ $TelegramCandidatesFile = Join-Path $TelegramLocalDir "telegram-ip-candidates.tx
 $TelegramIpFile = Join-Path $TelegramLocalDir "telegram-web-ip.cfg"
 $TelegramBackupDir = Join-Path $TelegramLocalDir "backup"
 $script:SessionEvents = New-Object System.Collections.Generic.List[string]
+$script:DiagnosticErrors = New-Object System.Collections.Generic.List[string]
+$script:AutoUploadAttempted = $false
 $script:ProxySnapshot = $null
 $script:ProxyCandidates = @()
 $script:ManualProxyHost = $null
@@ -144,10 +146,105 @@ function Write-InstallStage {
     $script:SessionEvents.Add(("{0:HH:mm:ss} | {1}/{2} | {3}" -f [DateTime]::Now,$Step,$Total,$Text))
 }
 
+
+function Add-DiagnosticError {
+    param([object]$ErrorRecord,[string]$Context = "Ошибка выполнения",[string]$Message)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("Контекст: " + $Context)
+    $parts.Add("Время: " + [DateTimeOffset]::Now.ToString("o"))
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+        $parts.Add("Exception: " + $ErrorRecord.Exception.ToString())
+        $parts.Add("FullyQualifiedErrorId: " + $ErrorRecord.FullyQualifiedErrorId)
+        $parts.Add("CategoryInfo: " + $ErrorRecord.CategoryInfo.ToString())
+        if ($ErrorRecord.TargetObject) { $parts.Add("TargetObject: " + [string]$ErrorRecord.TargetObject) }
+        if ($ErrorRecord.InvocationInfo) {
+            $inv = $ErrorRecord.InvocationInfo
+            if ($inv.MyCommand) { $parts.Add("Command: " + $inv.MyCommand.Name) }
+            if ($inv.ScriptName) { $parts.Add("Script: " + $inv.ScriptName) }
+            if ($inv.ScriptLineNumber) { $parts.Add("Line: " + $inv.ScriptLineNumber + "; column: " + $inv.OffsetInLine) }
+            if ($inv.Line) { $parts.Add("SourceLine: " + $inv.Line.Trim()) }
+            if ($inv.PositionMessage) { $parts.Add("Position: " + $inv.PositionMessage) }
+        }
+        if ($ErrorRecord.ScriptStackTrace) { $parts.Add("ScriptStackTrace: " + $ErrorRecord.ScriptStackTrace) }
+    }
+    elseif ($Message) { $parts.Add("Message: " + $Message) }
+    elseif ($ErrorRecord) { $parts.Add("Message: " + [string]$ErrorRecord) }
+    $entry = Protect-ReportText ($parts -join [Environment]::NewLine)
+    $script:DiagnosticErrors.Add($entry)
+    if ($script:DiagnosticErrors.Count -gt 50) { $script:DiagnosticErrors.RemoveAt(0) }
+}
+
+function Send-DiagnosticReport {
+    param([string]$Reason = "Ручная выгрузка логов")
+    Write-C ("Причина выгрузки: " + $Reason) DarkGray
+    $reportPath = Save-DiagnosticReport
+    if ([string]::IsNullOrWhiteSpace([string]$reportPath) -or -not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+        Write-C "Не удалось подготовить файл диагностики. Локальная выгрузка не создана." Red
+        return $null
+    }
+    $zipPath = [IO.Path]::ChangeExtension($reportPath, ".zip")
+    try {
+        Compress-Archive -LiteralPath $reportPath -DestinationPath $zipPath -CompressionLevel Optimal -Force -ErrorAction Stop
+        $zipInfo = Get-Item -LiteralPath $zipPath -ErrorAction Stop
+        if ($zipInfo.Length -gt 4MB) { throw "Архив превышает лимит анонимной загрузки Beacon (4 МБ): $($zipInfo.Length) bytes." }
+        $boundary = "----PesherkinoFix" + [Guid]::NewGuid().ToString("N")
+        $nl = ([char]13).ToString() + ([char]10).ToString()
+        $fileBytes = [IO.File]::ReadAllBytes($zipPath)
+        $head = "--" + $boundary + $nl + 'Content-Disposition: form-data; name="file"; filename="Pesherkino-diagnostics.zip"' + $nl + "Content-Type: application/zip" + $nl + $nl
+        $tail = $nl + "--" + $boundary + "--" + $nl
+        $headBytes = [Text.Encoding]::UTF8.GetBytes($head)
+        $tailBytes = [Text.Encoding]::UTF8.GetBytes($tail)
+        $oldTls = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $oldTls -bor [Net.SecurityProtocolType]::Tls12
+            $request = [Net.HttpWebRequest]::Create("https://beacon.host/v1/upload")
+            $request.Method = "POST"
+            $request.ContentType = "multipart/form-data; boundary=$boundary"
+            $request.UserAgent = "PESHERKINO-FIX/2.1"
+            $request.Headers.Add("X-Beacon-Client", "pesherkino-fix/2.1")
+            $request.Timeout = 25000
+            $request.ReadWriteTimeout = 25000
+            $request.KeepAlive = $false
+            $request.ContentLength = [long]($headBytes.Length + $fileBytes.Length + $tailBytes.Length)
+            $stream = $request.GetRequestStream()
+            try {
+                $stream.Write($headBytes,0,$headBytes.Length)
+                $stream.Write($fileBytes,0,$fileBytes.Length)
+                $stream.Write($tailBytes,0,$tailBytes.Length)
+            } finally { $stream.Dispose() }
+            $response = $request.GetResponse()
+            try {
+                $reader = [IO.StreamReader]::new($response.GetResponseStream())
+                try { $url = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+            } finally { $response.Dispose() }
+        } finally { [Net.ServicePointManager]::SecurityProtocol = $oldTls }
+        if (-not ($url.StartsWith("https://") -and $url.Contains(".beacon.host"))) { throw "Beacon вернул неожиданный ответ: $(Protect-ReportText $url)" }
+        Write-C "[OK] Диагностический архив загружен. Ссылка действует около 24 часов:" Green
+        Write-C $url White
+        Write-C "Отправьте ссылку в @pesherkino_support. Локальная копия: $zipPath" Gray
+        return $url
+    }
+    catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "Ошибка загрузки архива на beacon.host"
+        Write-C ("[!] Не удалось загрузить логи: " + (Protect-ReportText $_.Exception.Message)) Red
+        Write-C ("Локальные файлы сохранены: " + $reportPath + " ; " + $zipPath) Yellow
+        Write-C "Отправьте ZIP вручную в @pesherkino_support." Yellow
+        return $null
+    }
+}
+
 function Show-ActionError {
-    param([string]$Message, [string]$Advice = "Выберите «Проверить соединение», затем сохраните отчёт для @pesherkino_support.")
+    param([string]$Message,[string]$Advice = "Повторите действие. Подробные логи автоматически отправлены для поддержки.",[object]$ErrorRecord)
+    if ($ErrorRecord) {
+        Add-DiagnosticError -ErrorRecord $ErrorRecord -Context "Сбой операции PESHERKINO FIX"
+        if ([string]::IsNullOrWhiteSpace($Message)) { $Message = [string]$ErrorRecord.Exception.Message }
+    } else { Add-DiagnosticError -Message $Message -Context "Сбой операции PESHERKINO FIX" }
     Write-C ("[Ошибка] " + $Message) Red
     Write-C ("Что сделать: " + $Advice) Yellow
+    if (-not $script:AutoUploadAttempted) {
+        $script:AutoUploadAttempted = $true
+        Send-DiagnosticReport -Reason $Message | Out-Null
+    }
 }
 
 function Write-C {
@@ -614,7 +711,7 @@ function Install-DiscordApplication {
         return $true
     }
     catch {
-        Show-ActionError $_.Exception.Message "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
+        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
         return $false
     }
     finally {
@@ -659,7 +756,7 @@ function Install-DiscordAndDrover {
     if (Install-DiscordApplication) {
         if (Deploy-Drover -Mode Install -ContinueInstallation) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
     }
 }
@@ -1361,7 +1458,7 @@ function Deploy-Droute {
         Write-C "UDP ASSOCIATE согласован; фактическую передачу голосового UDP нужно отдельно проверить тестовым звонком." Gray
         return $true
     } catch {
-        Show-ActionError $_.Exception.Message "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
+        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
         return $false
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1545,8 +1642,10 @@ function Deploy-Drover {
     Write-InstallStage (1 + $offset) $steps "Проверка подключения и DNS"
     $null = Invoke-NetherusDnsRepair
     if (-not (Test-PesherkinoProxy)) {
+        Add-DiagnosticError -Message ("Прокси-проверка не пройдена. Подробности LastDiagnostic: " + (($script:LastDiagnostic | ForEach-Object { "$($_.Name): success=$($_.Good); code=$($_.Code); detail=$($_.Detail)" }) -join " | ")) -Context "Установка/восстановление остановлена: прокси недоступен"
         Write-Host ""
         Write-C "Поддержка: @pesherkino_support" Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Прокси недоступен" | Out-Null }
         return $false
     }
 
@@ -1627,13 +1726,13 @@ function Deploy-Drover {
         Write-C "Откройте Discord обычным способом или основным действием в меню." White
         if ($newDiscord) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
         return $true
     }
     catch {
         Write-Host ""
-        Show-ActionError $_.Exception.Message
+        Show-ActionError $_.Exception.Message -ErrorRecord $_
         return $false
     }
     finally {
@@ -1712,7 +1811,7 @@ function Uninstall-PesherkinoDiscord {
         Write-C "[4/4] Проверка завершена." Green
         Write-C "[OK] Подключение Pesherkino удалено (Drover и Droute). Сам Discord не затронут." Green
     } catch {
-        Show-ActionError $_.Exception.Message "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
+        Show-ActionError $_.Exception.Message -ErrorRecord $_ "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
     }
 }
 function Get-ActiveDiscordDirs {
@@ -2218,6 +2317,9 @@ function Save-DiagnosticReport {
         foreach ($check in $script:LastDiagnostic) {
             $lines.Add(("{0}: {1}; HTTP {2}; {3}" -f $check.Name,$check.Good,$check.Code,(Protect-ReportText $check.Detail)))
         }
+        $lines.Add(""); $lines.Add("Подробные ошибки PowerShell:")
+        if ($script:DiagnosticErrors.Count -eq 0) { $lines.Add("Зафиксированных исключений нет.") }
+        foreach ($errorEntry in $script:DiagnosticErrors) { $lines.Add($errorEntry); $lines.Add("") }
         $lines.Add(""); $lines.Add("События этой сессии:")
         foreach ($event in $script:SessionEvents) { $lines.Add((Protect-ReportText $event)) }
         [IO.File]::WriteAllLines($path,$lines.ToArray(),(New-Object Text.UTF8Encoding($true)))
@@ -2226,7 +2328,7 @@ function Save-DiagnosticReport {
         Write-C "Просмотрите файл и при необходимости отправьте его в @pesherkino_support." Gray
         return $path
     }
-    catch { Show-ActionError $_.Exception.Message "Проверьте доступ к папке документов и попробуйте сохранить отчёт ещё раз." }
+    catch { Add-DiagnosticError -ErrorRecord $_ -Context "Не удалось сохранить локальный диагностический отчёт"; Write-C ("Не удалось сохранить отчёт: " + $_.Exception.Message) Red }
 }
 
 function Get-CompatibilityHome {
@@ -2657,7 +2759,7 @@ function Show-Compatibility {
                 '3' { Restore-Compatibility }
                 default { continue }
             }
-        } catch { Show-ActionError $_.Exception.Message "Настройки, копии и откат доступны в разделе совместимости." }
+        } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Настройки, копии и откат доступны в разделе совместимости." }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -3097,7 +3199,7 @@ function Show-TelegramWebStatus {
         else { Write-C ("Исходная резервная копия пока не создана: " + $state.BackupPath) Gray }
         if ($state.HasLastBackup) { Write-C ("Копия hosts перед последним изменением: " + $state.LastBackupPath) Gray }
     }
-    catch { Show-ActionError $_.Exception.Message "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
+    catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
 }
 
 function Disable-TelegramWebFix {
@@ -3126,7 +3228,7 @@ function Disable-TelegramWebFix {
         if ($message -match '(?i)user.?canceled|cancelled|отмен') {
             Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
         }
-        else { Show-ActionError $message "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
+        else { Show-ActionError $message -ErrorRecord $_ "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
     }
 }
 
@@ -3197,7 +3299,7 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction },
         [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал работать"; Action = "Repair" },
         [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Прокси, API и сервер загрузки"; Action = "Status" },
-        [pscustomobject]@{ Key = "4"; Label = "Сохранить отчёт"; Hint = "Для обращения в поддержку"; Action = "Report" },
+        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Создать архив и получить ссылку"; Action = "Report" },
         [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
         [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover / Droute"; Action = "EngineSelect" },
         [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить по файлам и исправить header"; Action = "EngineCheck" },
@@ -3321,6 +3423,7 @@ function Wait-TuiKey {
 
 function Invoke-MenuAction {
     param([string]$Action)
+    $script:AutoUploadAttempted = $false
     switch ($Action) {
         "InstallDiscord" { Install-DiscordAndDrover }
         "Install" { Deploy-Drover -Mode Install | Out-Null }
@@ -3365,7 +3468,7 @@ function Show-FallbackMenu {
         $item = $items | Where-Object { $_.Key -eq $choice -or $_.FallbackKey -eq $choice } | Select-Object -First 1
         if (-not $item) { continue }
         if ($item.Action -eq "Exit") { return }
-        try { Invoke-MenuAction $item.Action } catch { Show-ActionError $_.Exception.Message }
+        try { Invoke-MenuAction $item.Action } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -3406,7 +3509,7 @@ function Show-Menu {
             if ($execute) {
                 if ($items[$selected].Action -eq "Exit") { return }
                 try { [Console]::CursorVisible = $true } catch {}
-                try { Invoke-MenuAction $items[$selected].Action } catch { Show-ActionError $_.Exception.Message }
+                try { Invoke-MenuAction $items[$selected].Action } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ }
                 Wait-TuiKey
                 try { [Console]::CursorVisible = $false } catch {}
                 $snapshot = Get-MenuSnapshot
@@ -3421,6 +3524,7 @@ function Show-Menu {
 }
 
 try {
+    $script:AutoUploadAttempted = $false
     if ($Action -eq "Menu") {
         Test-InstalledDiscordEngine -Startup
     }
@@ -3430,7 +3534,7 @@ try {
         "Repair" { Deploy-Drover -Mode Repair | Out-Null }
         "Uninstall" { Uninstall-PesherkinoDiscord }
         "Status" { Show-Status }
-        "Report" { Save-DiagnosticReport | Out-Null }
+        "Report" { Send-DiagnosticReport -Reason "Ручная выгрузка из меню" | Out-Null }
         "Help" { Show-Help }
         "About" { Show-About }
         "Compatibility" { Show-Compatibility }
