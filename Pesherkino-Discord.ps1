@@ -2283,7 +2283,12 @@ function Select-ProxyServer {
 function Get-MenuSnapshot {
     param([switch]$RefreshNetwork, [switch]$SkipNetwork)
     $dirs = @(Get-ActiveDiscordDirs)
-    $states = @($dirs | ForEach-Object { Get-DroverState -Dir $_ })
+    if ($script:Engine -eq "droute") {
+        $states = @($dirs | ForEach-Object { Get-DrouteState -Dir $_ })
+    }
+    else {
+        $states = @($dirs | ForEach-Object { Get-DroverState -Dir $_ })
+    }
     $primaryLabel = "Установить Discord"
     $primaryHint = "И настроить подключение"
     $primaryAction = "InstallDiscord"
@@ -2310,7 +2315,24 @@ function Get-MenuSnapshot {
     $telegramWebState = if ($telegramWeb.IsActive) { "Установлен · активен" } else { "Не установлен" }
     $telegramWebColor = if ($telegramWeb.IsActive) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
     $network = $script:ProxySnapshot
-    if (-not $SkipNetwork) { $network = Get-ProxySnapshot -Refresh:$RefreshNetwork }
+    if (-not $SkipNetwork) {
+        try {
+            $network = Get-ProxySnapshot -Refresh:$RefreshNetwork
+        }
+        catch {
+            $message = "Ошибка проверки прокси: " + (Protect-ReportText $_.Exception.Message)
+            try { $script:DiagnosticErrors.Add($message) } catch {}
+            try { $script:SessionEvents.Add(("{0:HH:mm:ss} | {1}" -f [DateTime]::Now,$message)) } catch {}
+            if (-not $network) {
+                $network = [pscustomobject]@{
+                    State = "Не удалось проверить"
+                    Color = [ConsoleColor]::Yellow
+                    CheckedAt = [DateTime]::UtcNow
+                    Candidates = @()
+                }
+            }
+        }
+    }
     return [pscustomobject]@{
         ProxyState = $(if ($network) { $network.State } else { "Не проверен" })
         SystemState = (Get-SystemSummary).Windows
@@ -3450,14 +3472,14 @@ function Get-MenuItems {
         [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
         [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал подключаться"; Action = "Repair"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
         [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Проверить прокси, Discord API и сеть"; Action = "Status"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
-        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
         [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить доступные серверы"; Action = "ProxySelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover или Droute"; Action = "EngineSelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить конфигурацию автоматически"; Action = "EngineCheck"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Настройки, резервные копии и откат"; Action = "Compatibility"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение Discord Fix"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
         [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
         [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
-        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение Discord Fix"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "НАСТРОЙКИ DISCORD FIX" },
         [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Найти рабочий IP и обновить hosts"; Action = "TelegramFix"; Section = "TELEGRAM WEB" },
         [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Проверить Telegram Web"; Hint = "Статус hosts и доступность IP"; Action = "TelegramStatus"; Section = "TELEGRAM WEB" },
         [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только добавленные скриптом записи"; Action = "TelegramDisable"; Section = "TELEGRAM WEB" },
@@ -3628,7 +3650,16 @@ function Show-FallbackMenu {
         $choice = Read-Host "Выберите действие"
         # Read-Host returns an empty value at EOF when stdin is redirected.
         if ($null -eq $choice -or ([Console]::IsInputRedirected -and [string]::IsNullOrEmpty($choice))) { return }
-        if ($choice -ieq "r") { $null = Get-MenuSnapshot -RefreshNetwork; continue }
+        if ($choice -ieq "r") {
+            try { $snapshot = Get-MenuSnapshot -RefreshNetwork }
+            catch {
+                $message = Protect-ReportText $_.Exception.Message
+                try { $script:DiagnosticErrors.Add("Ошибка обновления меню: " + $message) } catch {}
+                Write-C ("Не удалось обновить состояние: " + $message) Yellow
+                Read-Host "Enter для продолжения" | Out-Null
+            }
+            continue
+        }
         $item = $items | Where-Object { $_.Key -eq $choice -or $_.FallbackKey -eq $choice } | Select-Object -First 1
         if (-not $item) { continue }
         if ($item.Action -eq "Exit") { return }
@@ -3662,7 +3693,18 @@ function Show-Menu {
                 "DownArrow" { $selected = ($selected + 1) % $items.Count }
                 "S" { $selected = ($selected + 1) % $items.Count }
                 "Escape" { return }
-                "R" { $snapshot = Get-MenuSnapshot -RefreshNetwork; Draw-MainMenu $selected $snapshot }
+                "R" {
+                    try {
+                        $snapshot = Get-MenuSnapshot -RefreshNetwork
+                    }
+                    catch {
+                        $message = Protect-ReportText $_.Exception.Message
+                        try { $script:DiagnosticErrors.Add("Ошибка обновления меню: " + $message) } catch {}
+                        Write-C ("Не удалось обновить состояние: " + $message) Yellow
+                        Wait-TuiKey
+                    }
+                    Draw-MainMenu $selected $snapshot
+                }
                 "Enter" { $execute = $true }
                 default {
                     for ($i = 0; $i -lt $items.Count; $i++) {
