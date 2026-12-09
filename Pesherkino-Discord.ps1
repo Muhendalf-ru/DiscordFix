@@ -1,4 +1,4 @@
-$Action = "Menu"
+﻿$Action = "Menu"
 $AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect","EngineCheck")
 
 if ($args.Count -gt 0) {
@@ -93,6 +93,8 @@ $TelegramCandidatesFile = Join-Path $TelegramLocalDir "telegram-ip-candidates.tx
 $TelegramIpFile = Join-Path $TelegramLocalDir "telegram-web-ip.cfg"
 $TelegramBackupDir = Join-Path $TelegramLocalDir "backup"
 $script:SessionEvents = New-Object System.Collections.Generic.List[string]
+$script:DiagnosticErrors = New-Object System.Collections.Generic.List[string]
+$script:AutoUploadAttempted = $false
 $script:ProxySnapshot = $null
 $script:ProxyCandidates = @()
 $script:ManualProxyHost = $null
@@ -120,7 +122,8 @@ function Protect-ReportText {
     }
     $Text = $Text -replace '(?i)(https?://)[^/\s@]+@', '$1[credentials]@'
     $Text = $Text -replace '(?im)((?:authorization|cookie)\s*[=:]\s*)[^\r\n]+', '$1[hidden]'
-    return ($Text -replace '(?i)((?:token|password)\s*[=:]\s*)[^\s;]+', '$1[hidden]')
+    $Text = $Text -replace '(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*', '$1[hidden]'
+    return ($Text -replace '(?i)((?:token|password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret)\s*[=:]\s*)[^\s;]+', '$1[hidden]')
 }
 
 function Write-Accent {
@@ -144,10 +147,176 @@ function Write-InstallStage {
     $script:SessionEvents.Add(("{0:HH:mm:ss} | {1}/{2} | {3}" -f [DateTime]::Now,$Step,$Total,$Text))
 }
 
+
+function Add-DiagnosticError {
+    param([object]$ErrorRecord,[string]$Context = "Ошибка выполнения",[string]$Message)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("Контекст: " + $Context)
+    $parts.Add("Время: " + [DateTimeOffset]::Now.ToString("o"))
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+        $parts.Add("Exception: " + $ErrorRecord.Exception.ToString())
+        $parts.Add("FullyQualifiedErrorId: " + $ErrorRecord.FullyQualifiedErrorId)
+        $parts.Add("CategoryInfo: " + $ErrorRecord.CategoryInfo.ToString())
+        if ($ErrorRecord.TargetObject) { $parts.Add("TargetObject: " + [string]$ErrorRecord.TargetObject) }
+        if ($ErrorRecord.InvocationInfo) {
+            $inv = $ErrorRecord.InvocationInfo
+            if ($inv.MyCommand) { $parts.Add("Command: " + $inv.MyCommand.Name) }
+            if ($inv.ScriptName) { $parts.Add("Script: " + $inv.ScriptName) }
+            if ($inv.ScriptLineNumber) { $parts.Add("Line: " + $inv.ScriptLineNumber + "; column: " + $inv.OffsetInLine) }
+            if ($inv.Line) { $parts.Add("SourceLine: " + $inv.Line.Trim()) }
+            if ($inv.PositionMessage) { $parts.Add("Position: " + $inv.PositionMessage) }
+        }
+        if ($ErrorRecord.ScriptStackTrace) { $parts.Add("ScriptStackTrace: " + $ErrorRecord.ScriptStackTrace) }
+    }
+    elseif ($Message) { $parts.Add("Message: " + $Message) }
+    elseif ($ErrorRecord) { $parts.Add("Message: " + [string]$ErrorRecord) }
+    $entry = Protect-ReportText ($parts -join [Environment]::NewLine)
+    $script:DiagnosticErrors.Add($entry)
+    if ($script:DiagnosticErrors.Count -gt 50) { $script:DiagnosticErrors.RemoveAt(0) }
+}
+
+function Get-DiagnosticUploadCooldownPath {
+    $root = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = [IO.Path]::GetTempPath() }
+    $root = Join-Path $root "Pesherkino"
+    return (Join-Path $root "diagnostics-upload-cooldown.txt")
+}
+
+function Get-DiagnosticUploadCooldown {
+    $path = Get-DiagnosticUploadCooldownPath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $until = [DateTimeOffset]::Parse((Get-Content -LiteralPath $path -Raw -ErrorAction Stop).Trim())
+        if ($until -gt [DateTimeOffset]::Now) { return $until }
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    } catch { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    return $null
+}
+
+function Set-DiagnosticUploadCooldown {
+    param([DateTimeOffset]$Until)
+    try {
+        $path = Get-DiagnosticUploadCooldownPath
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force -ErrorAction Stop
+        [IO.File]::WriteAllText($path,$Until.ToString("o"),(New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+function Show-DiagnosticLocalFallback {
+    param([string]$Folder,[string]$ZipPath,[string]$Reason)
+    Write-C ""
+    Write-C "Логи собраны и сохранены на этом компьютере." Yellow
+    Write-C ("Папка: " + $Folder) White
+    if ($ZipPath -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        Write-C ("Архив: " + $ZipPath) White
+        Write-C "Отправьте ZIP-файл в @pesherkino_support — повторно собирать логи не нужно." Gray
+    }
+    else {
+        Write-C "Архив ZIP не создан. Отправьте TXT-отчёт из указанной папки в @pesherkino_support." Gray
+    }
+    if ($Reason) { Write-C $Reason DarkGray }
+}
+
+function Send-DiagnosticReport {
+    param([string]$Reason = "Ручная выгрузка логов")
+    Write-C ("Причина выгрузки: " + $Reason) DarkGray
+    $reportPath = Save-DiagnosticReport
+    if ([string]::IsNullOrWhiteSpace([string]$reportPath) -or -not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+        Write-C "Не удалось подготовить файл диагностики. Проверьте доступ к папке «Документы»." Red
+        return $null
+    }
+    $zipPath = [IO.Path]::ChangeExtension($reportPath, ".zip")
+    $reportFolder = Split-Path -Parent $reportPath
+    try {
+        Compress-Archive -LiteralPath $reportPath -DestinationPath $zipPath -CompressionLevel Optimal -Force -ErrorAction Stop
+        $zipInfo = Get-Item -LiteralPath $zipPath -ErrorAction Stop
+        if ($zipInfo.Length -gt 4MB) { throw "Архив больше допустимых 4 МБ: $($zipInfo.Length) bytes." }
+        $cooldownUntil = Get-DiagnosticUploadCooldown
+        if ($cooldownUntil) {
+            $remaining = [Math]::Max(1,[int][Math]::Ceiling(($cooldownUntil - [DateTimeOffset]::Now).TotalMinutes))
+            Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Сервис временно ограничил загрузку. Повторная попытка будет доступна примерно через $remaining мин.")
+            return $null
+        }
+        $boundary = "----PesherkinoFix" + [Guid]::NewGuid().ToString("N")
+        $nl = ([char]13).ToString() + ([char]10).ToString()
+        $fileBytes = [IO.File]::ReadAllBytes($zipPath)
+        $head = "--" + $boundary + $nl + 'Content-Disposition: form-data; name="file"; filename="Pesherkino-diagnostics.zip"' + $nl + "Content-Type: application/zip" + $nl + $nl
+        $tail = $nl + "--" + $boundary + "--" + $nl
+        $headBytes = [Text.Encoding]::UTF8.GetBytes($head)
+        $tailBytes = [Text.Encoding]::UTF8.GetBytes($tail)
+        $oldTls = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $oldTls -bor [Net.SecurityProtocolType]::Tls12
+            $request = [Net.HttpWebRequest]::Create("https://beacon.host/v1/upload")
+            $request.Method = "POST"
+            $request.ContentType = "multipart/form-data; boundary=$boundary"
+            $request.UserAgent = "PESHERKINO-FIX/2.1"
+            $request.Headers.Add("X-Beacon-Client", "pesherkino-fix/2.1")
+            $request.Timeout = 25000
+            $request.ReadWriteTimeout = 25000
+            $request.KeepAlive = $false
+            $request.ContentLength = [long]($headBytes.Length + $fileBytes.Length + $tailBytes.Length)
+            $stream = $request.GetRequestStream()
+            try {
+                $stream.Write($headBytes,0,$headBytes.Length)
+                $stream.Write($fileBytes,0,$fileBytes.Length)
+                $stream.Write($tailBytes,0,$tailBytes.Length)
+            } finally { $stream.Dispose() }
+            $response = $request.GetResponse()
+            try {
+                $reader = [IO.StreamReader]::new($response.GetResponseStream())
+                try { $url = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+            } finally { $response.Dispose() }
+        } finally { [Net.ServicePointManager]::SecurityProtocol = $oldTls }
+        $uploadUri = $null
+        if (-not [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uploadUri) -or $uploadUri.Scheme -ne "https" -or ($uploadUri.Host -ne "beacon.host" -and -not $uploadUri.Host.EndsWith(".beacon.host",[StringComparison]::OrdinalIgnoreCase))) { throw "Beacon вернул неожиданный адрес загрузки: $(Protect-ReportText $url)" }
+        Write-C ""
+        Write-C "[OK] Логи успешно загружены." Green
+        Write-C "Ссылка для поддержки (действует около 24 часов):" Gray
+        Write-C $url White
+        Write-C ("Локальная копия: " + $zipPath) DarkGray
+        Write-C "Отправьте ссылку в @pesherkino_support." Green
+        return $url
+    }
+    catch {
+        $statusCode = 0
+        $retryAfter = $null
+        try {
+            if ($_.Exception.Response -is [Net.HttpWebResponse]) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+                $retryHeader = $_.Exception.Response.Headers["Retry-After"]
+                if ($retryHeader) {
+                    $seconds = 0
+                    if ([int]::TryParse($retryHeader,[ref]$seconds)) { $retryAfter = [DateTimeOffset]::Now.AddSeconds([Math]::Max(60,$seconds)) }
+                    else { $parsedDate = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse($retryHeader,[ref]$parsedDate)) { $retryAfter = $parsedDate } }
+                }
+            }
+        } catch { }
+        if ($statusCode -eq 429) {
+            if (-not $retryAfter -or $retryAfter -le [DateTimeOffset]::Now) { $retryAfter = [DateTimeOffset]::Now.AddHours(1) }
+            Set-DiagnosticUploadCooldown -Until $retryAfter
+            $minutes = [Math]::Max(1,[int][Math]::Ceiling(($retryAfter - [DateTimeOffset]::Now).TotalMinutes))
+            Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Достигнут лимит сервиса: до 5 загрузок в час с одного IP. Это не ошибка PESHERKINO FIX. Повторная попытка будет доступна примерно через $minutes мин.")
+            return $null
+        }
+        Add-DiagnosticError -ErrorRecord $_ -Context "Ошибка загрузки архива на beacon.host"
+        Show-DiagnosticLocalFallback -Folder $reportFolder -ZipPath $zipPath -Reason ("Не удалось отправить архив в интернет: " + (Protect-ReportText $_.Exception.Message))
+        return $null
+    }
+}
+
 function Show-ActionError {
-    param([string]$Message, [string]$Advice = "Выберите «Проверить соединение», затем сохраните отчёт для @pesherkino_support.")
+    param([string]$Message,[string]$Advice = "Повторите действие. Скрипт попытается загрузить подробный диагностический архив; при недоступности сервиса сохранит локальную копию.",[object]$ErrorRecord)
+    if ($ErrorRecord) {
+        Add-DiagnosticError -ErrorRecord $ErrorRecord -Context "Сбой операции PESHERKINO FIX"
+        if ([string]::IsNullOrWhiteSpace($Message)) { $Message = [string]$ErrorRecord.Exception.Message }
+    } else { Add-DiagnosticError -Message $Message -Context "Сбой операции PESHERKINO FIX" }
     Write-C ("[Ошибка] " + $Message) Red
     Write-C ("Что сделать: " + $Advice) Yellow
+    if (-not $script:AutoUploadAttempted) {
+        $script:AutoUploadAttempted = $true
+        Send-DiagnosticReport -Reason $Message | Out-Null
+    }
 }
 
 function Write-C {
@@ -563,11 +732,20 @@ function Install-DiscordApplication {
         $setup = Join-Path $work "DiscordSetup.exe"
         Write-InstallStage 1 7 "Скачивание Discord"
         $proxyCheck = Get-ProxySnapshot -Refresh
+        $activeProxyPort = if ($script:Engine -eq "droute") { $DrouteProxyPort } else { $ProxyPort }
         if ($proxyCheck.SelectedHost) {
-            Write-C ("[*] Выбран прокси " + $proxyCheck.SelectedHost + ":" + $ProxyPort + " (" + $proxyCheck.SelectedLatencyMs + " мс).") Cyan
+            Write-C ("[*] Выбран прокси " + $proxyCheck.SelectedHost + ":" + $activeProxyPort + " (" + $proxyCheck.SelectedLatencyMs + " мс).") Cyan
         }
-        else { Write-C "[!] Оба прокси недоступны для Discord. Попробую прямую загрузку официального установщика." Yellow }
-        Write-C "[*] Скачиваю оригинальный Discord Stable через Pesherkino proxy..." Cyan
+        else {
+            $proxyType = if ($script:Engine -eq "droute") { "SOCKS5 endpoint" } else { "HTTP proxy" }
+            Write-C ("[!] Нет доступного " + $proxyType + ". Проверю возможность прямой загрузки официального установщика.") Yellow
+        }
+        if ($script:Engine -eq "droute") {
+            Write-C "[*] Загружаю официальный Discord Stable напрямую; Droute будет установлен после загрузки." Cyan
+        }
+        else {
+            Write-C "[*] Скачиваю оригинальный Discord Stable через Pesherkino proxy..." Cyan
+        }
         if($script:Engine -eq "droute") {
             Write-C "[*] SOCKS5 используется ядром Droute после установки Discord; установщик загружаю напрямую." Cyan
             Receive-DiscordInstaller -OutFile $setup
@@ -610,11 +788,11 @@ function Install-DiscordApplication {
         if ($stableDirs.Count -eq 0) { throw "Установщик завершился, но Discord.exe не найден. Проверьте окно и лог установки." }
 
         Stop-Discord
-        Write-C "[OK] Discord Stable установлен. Далее устанавливаю Drover." Green
+        Write-C ("[OK] Discord Stable установлен. Далее устанавливаю ядро " + $script:Engine.ToUpperInvariant() + ".") Green
         return $true
     }
     catch {
-        Show-ActionError $_.Exception.Message "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте окно установщика и соединение. Для загрузки прокси должен разрешать discord.com и *.discordapp.net. Сохраните отчёт при повторной ошибке."
         return $false
     }
     finally {
@@ -659,7 +837,7 @@ function Install-DiscordAndDrover {
     if (Install-DiscordApplication) {
         if (Deploy-Drover -Mode Install -ContinueInstallation) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
     }
 }
@@ -1361,7 +1539,7 @@ function Deploy-Droute {
         Write-C "UDP ASSOCIATE согласован; фактическую передачу голосового UDP нужно отдельно проверить тестовым звонком." Gray
         return $true
     } catch {
-        Show-ActionError $_.Exception.Message "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Проверьте доступность SOCKS5 :4444, UDP relay и сохраните диагностический отчёт."
         return $false
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1545,16 +1723,20 @@ function Deploy-Drover {
     Write-InstallStage (1 + $offset) $steps "Проверка подключения и DNS"
     $null = Invoke-NetherusDnsRepair
     if (-not (Test-PesherkinoProxy)) {
+        Add-DiagnosticError -Message ("Прокси-проверка не пройдена. Подробности LastDiagnostic: " + (($script:LastDiagnostic | ForEach-Object { "$($_.Name): success=$($_.Good); code=$($_.Code); detail=$($_.Detail)" }) -join " | ")) -Context "Установка/восстановление остановлена: прокси недоступен"
         Write-Host ""
         Write-C "Поддержка: @pesherkino_support" Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Прокси недоступен" | Out-Null }
         return $false
     }
 
     if ($dirs.Count -eq 0) {
+        Add-DiagnosticError -Message "Discord Stable / PTB / Canary не найден. Проверены стандартные пути, реестр Windows и Discord URI registration." -Context "Установка или восстановление не может продолжиться"
         Write-Host ""
         Write-C "[ERROR] Discord Stable / PTB / Canary не найден." Red
         Write-C "Проверены стандартные пути, реестр Windows и Discord URI registration." DarkGray
         Write-C "Выберите «Установить Discord» в меню." Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Discord не найден" | Out-Null }
         return $false
     }
 
@@ -1627,13 +1809,13 @@ function Deploy-Drover {
         Write-C "Откройте Discord обычным способом или основным действием в меню." White
         if ($newDiscord) {
             try { Start-DiscordForLogin }
-            catch { Show-ActionError $_.Exception.Message "Запустите Discord вручную или выберите «Восстановить подключение»." }
+            catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Запустите Discord вручную или выберите «Восстановить подключение»." }
         }
         return $true
     }
     catch {
         Write-Host ""
-        Show-ActionError $_.Exception.Message
+        Show-ActionError $_.Exception.Message -ErrorRecord $_
         return $false
     }
     finally {
@@ -1712,7 +1894,7 @@ function Uninstall-PesherkinoDiscord {
         Write-C "[4/4] Проверка завершена." Green
         Write-C "[OK] Подключение Pesherkino удалено (Drover и Droute). Сам Discord не затронут." Green
     } catch {
-        Show-ActionError $_.Exception.Message "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
+        Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Закройте Discord полностью и повторите удаление. Сторонние файлы и сам Discord не удаляются."
     }
 }
 function Get-ActiveDiscordDirs {
@@ -1931,12 +2113,16 @@ function Invoke-NetherusDnsRepair {
         $selectedAdapter = $routeCandidates | Sort-Object Metric | Select-Object -First 1 -ExpandProperty Adapter
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: выбор интерфейса"
         Write-C ("[DNS] Не удалось определить физический интерфейс с маршрутом в интернет: " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: выбор интерфейса" | Out-Null }
         return $false
     }
 
     if (-not $selectedAdapter) {
+        Add-DiagnosticError -Message "Не найден активный физический интерфейс с IPv4-маршрутом по умолчанию."
         Write-C "[DNS] Не найден активный физический интерфейс с IPv4-маршрутом по умолчанию. Виртуальные интерфейсы не трогаю." Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Не найден физический сетевой интерфейс" | Out-Null }
         return $false
     }
 
@@ -1948,7 +2134,9 @@ function Invoke-NetherusDnsRepair {
         $originalServers = @($dnsInfo.ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: чтение DNS интерфейса"
         Write-C ("[DNS] Не удалось прочитать исходные DNS интерфейса " + $interfaceAlias + ": " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: чтение DNS интерфейса" | Out-Null }
         return $false
     }
 
@@ -1969,7 +2157,9 @@ function Invoke-NetherusDnsRepair {
         }
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: резервное копирование"
         Write-C ("[DNS] Не удалось сохранить резервную копию DNS: " + $_.Exception.Message) Yellow
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: резервное копирование" | Out-Null }
         return $false
     }
 
@@ -2001,10 +2191,14 @@ function Invoke-NetherusDnsRepair {
             Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ResetServerAddresses -ErrorAction Stop
         }
         Clear-DnsClientCache
+        Add-DiagnosticError -Message "Контрольная проверка DNS после изменения не пройдена; исходные настройки восстановлены."
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "Контрольная проверка DNS не пройдена" | Out-Null }
         return $false
     }
     catch {
+        Add-DiagnosticError -ErrorRecord $_ -Context "DNS: изменение DNS"
         Write-C ("[DNS] Не удалось изменить DNS. Возможно, нужны права администратора: " + $_.Exception.Message) Red
+        if (-not $script:AutoUploadAttempted) { $script:AutoUploadAttempted = $true; Send-DiagnosticReport -Reason "DNS: изменение DNS" | Out-Null }
         try {
             if ($originalServers.Count -gt 0) {
                 Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses $originalServers -ErrorAction Stop
@@ -2098,7 +2292,12 @@ function Select-ProxyServer {
 function Get-MenuSnapshot {
     param([switch]$RefreshNetwork, [switch]$SkipNetwork)
     $dirs = @(Get-ActiveDiscordDirs)
-    $states = @($dirs | ForEach-Object { Get-DroverState -Dir $_ })
+    if ($script:Engine -eq "droute") {
+        $states = @($dirs | ForEach-Object { Get-DrouteState -Dir $_ })
+    }
+    else {
+        $states = @($dirs | ForEach-Object { Get-DroverState -Dir $_ })
+    }
     $primaryLabel = "Установить Discord"
     $primaryHint = "И настроить подключение"
     $primaryAction = "InstallDiscord"
@@ -2124,14 +2323,32 @@ function Get-MenuSnapshot {
     $telegramWeb = Get-TelegramWebState
     $telegramWebState = if ($telegramWeb.IsActive) { "Установлен · активен" } else { "Не установлен" }
     $telegramWebColor = if ($telegramWeb.IsActive) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray }
+    $systemSummary = Get-SystemSummary
     $network = $script:ProxySnapshot
-    if (-not $SkipNetwork) { $network = Get-ProxySnapshot -Refresh:$RefreshNetwork }
+    if (-not $SkipNetwork) {
+        try {
+            $network = Get-ProxySnapshot -Refresh:$RefreshNetwork
+        }
+        catch {
+            $message = "Ошибка проверки прокси: " + (Protect-ReportText $_.Exception.Message)
+            try { $script:DiagnosticErrors.Add($message) } catch {}
+            try { $script:SessionEvents.Add(("{0:HH:mm:ss} | {1}" -f [DateTime]::Now,$message)) } catch {}
+            if (-not $network) {
+                $network = [pscustomobject]@{
+                    State = "Не удалось проверить"
+                    Color = [ConsoleColor]::Yellow
+                    CheckedAt = [DateTime]::UtcNow
+                    Candidates = @()
+                }
+            }
+        }
+    }
     return [pscustomobject]@{
         ProxyState = $(if ($network) { $network.State } else { "Не проверен" })
-        SystemState = (Get-SystemSummary).Windows
-        SystemColor = (Get-SystemSummary).WindowsColor
-        NetworkState = (Get-SystemSummary).Network
-        NetworkColor = (Get-SystemSummary).NetworkColor
+        SystemState = $systemSummary.Windows
+        SystemColor = $systemSummary.WindowsColor
+        NetworkState = $systemSummary.Network
+        NetworkColor = $systemSummary.NetworkColor
         ProxyColor = $(if ($network) { $network.Color } else { [ConsoleColor]::Gray })
         DiscordState = $(if ($dirs.Count -gt 0) { "Установлен · вариантов: " + $dirs.Count } else { "Не установлен" })
         DiscordColor = $(if ($dirs.Count -gt 0) { [ConsoleColor]::Green } else { [ConsoleColor]::Gray })
@@ -2164,19 +2381,27 @@ function Show-Status {
     Write-C "Проверяю соединение. Это может занять около минуты." Cyan
     $network = Get-ProxySnapshot -Refresh
     if($script:Engine -eq "droute") {
-        $gateway = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "gateway.discord.gg" -TargetPort 443
-        $api = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "discord.com" -TargetPort 443
-        $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="Загрузка установщика выполняется напрямую; проверка SOCKS5 клиента пройдена"}
+        if (-not [string]::IsNullOrWhiteSpace([string]$network.SelectedHost)) {
+            $gateway = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "gateway.discord.gg" -TargetPort 443
+            $api = Test-Socks5Connect -ProxyServer $network.SelectedHost -TargetHost "discord.com" -TargetPort 443
+        }
+        else {
+            $reason = "Нет доступного SOCKS5 endpoint; проверка через Droute пропущена."
+            $gateway = [pscustomobject]@{Success=$false;StatusCode=0;StatusLine=$reason}
+            $api = [pscustomobject]@{Success=$false;StatusCode=0;Detail=$reason}
+        }
+        $download = [pscustomobject]@{Success=$true;StatusCode=0;Detail="В режиме Droute загрузка выполняется напрямую; отдельный тест CDN не выполнялся"}
     } else {
         $gateway = Test-ProxyConnect -TargetHost "gateway.discord.gg"
         $api = Test-DiscordWebRequest -Uri "https://discord.com/api/v10/gateway"
         $download = Test-DiscordWebRequest -Uri $DiscordDownloadUrl -Method Head
     }
+    $apiDetail = if ($script:Engine -eq "droute") { $api.StatusLine } else { $api.Detail }
     $script:LastDiagnostic = @(
         [pscustomobject]@{ Name = "Прокси → discord.com"; Good = $network.Discord.Success; Code = $network.Discord.StatusCode; Detail = $network.Discord.StatusLine },
         [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = $(if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }); Detail = $(if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" }) },
         [pscustomobject]@{ Name = "Gateway · CONNECT"; Good = $gateway.Success; Code = $gateway.StatusCode; Detail = $gateway.StatusLine },
-        [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $api.Detail },
+        [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $apiDetail },
         [pscustomobject]@{ Name = "Установщик · HTTPS и CDN"; Good = $download.Success; Code = $download.StatusCode; Detail = $download.Detail }
     )
     Write-Host ""
@@ -2192,43 +2417,105 @@ function Show-Status {
     Write-C "Проверка Gateway подтверждает CONNECT, вход и голос проверяются в приложении." Gray
     if (@($script:LastDiagnostic | Where-Object { -not $_.Good }).Count -gt 0) {
         Write-C "Что сделать: проверьте интернет, доступ к прокси и его список разрешённых доменов." Yellow
-        Write-C "Для поддержки выберите «Сохранить отчёт»." Yellow
+        Write-C "Для поддержки выберите «Выгрузить логи для поддержки»." Yellow
     }
 }
 function Save-DiagnosticReport {
+    $stage = "инициализация"
     try {
-        $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-        if ([string]::IsNullOrWhiteSpace($folder)) { $folder = Join-Path $env:LOCALAPPDATA "Pesherkino" }
-        $folder = Join-Path $folder "Pesherkino-Reports"
-        New-Item -ItemType Directory -Path $folder -Force | Out-Null
+        $stage = "поиск папки для отчёта"
+        $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+        $candidates = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace($documents)) { $candidates.Add((Join-Path $documents "Pesherkino-Reports")) }
+        if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $candidates.Add((Join-Path (Join-Path $env:USERPROFILE "Documents") "Pesherkino-Reports")) }
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $candidates.Add((Join-Path (Join-Path $env:LOCALAPPDATA "Pesherkino") "Pesherkino-Reports")) }
+        $candidates.Add((Join-Path ([IO.Path]::GetTempPath()) "Pesherkino-Reports"))
+        $folder = $null
+        $lastFolderError = $null
+        foreach ($candidate in $candidates) {
+            try {
+                [void][IO.Directory]::CreateDirectory($candidate)
+                $probe = Join-Path $candidate (".write-test-" + [guid]::NewGuid().ToString("N") + ".tmp")
+                [IO.File]::WriteAllText($probe,"ok")
+                [IO.File]::Delete($probe)
+                $folder = $candidate
+                break
+            } catch { $lastFolderError = $_.Exception.Message }
+        }
+        if ([string]::IsNullOrWhiteSpace($folder)) {
+            throw ("Не найдена доступная папка для отчёта. " + $lastFolderError)
+        }
+
+        $stage = "сбор состояния компонентов"
         $path = Join-Path $folder ("Pesherkino-Discord-" + [DateTime]::Now.ToString("yyyyMMdd-HHmmss-fff") + ".txt")
-        $snapshot = Get-MenuSnapshot -SkipNetwork
-        $lines = New-Object System.Collections.Generic.List[string]
+        $snapshot = $null
+        try { $snapshot = Get-MenuSnapshot -SkipNetwork } catch {
+            Add-DiagnosticError -ErrorRecord $_ -Context "Не удалось получить состояние компонентов для отчёта"
+        }
+        $systemSummary = $null
+        if (-not $snapshot) {
+            try { $systemSummary = Get-SystemSummary } catch {}
+        }
+        $lines = New-Object 'System.Collections.Generic.List[string]'
         $lines.Add("PESHERKINO FIX | интерфейс 2.1")
         $lines.Add("Дата: " + [DateTimeOffset]::Now.ToString("o"))
         $lines.Add("PowerShell: " + $PSVersionTable.PSVersion)
         $lines.Add("ОС: " + [Environment]::OSVersion.Version + "; x64: " + [Environment]::Is64BitOperatingSystem)
-        $activePort = if($script:Engine -eq "droute"){$DrouteProxyPort}else{$ProxyPort}
+        $activePort = if ($script:Engine -eq "droute") { $DrouteProxyPort } else { $ProxyPort }
         $lines.Add("Ядро: " + $script:Engine)
-        $lines.Add("Прокси: " + $ProxyHost + ":" + $activePort)
-        $lines.Add("Discord: " + $snapshot.DiscordState + "; подключение: " + $snapshot.DroverState)
-        foreach ($dir in $snapshot.Directories) { $lines.Add("Версия Discord: " + (Protect-ReportText $dir)) }
+        $lines.Add("Прокси-сервер: " + $ProxyHost + ":" + $activePort)
+        if ($snapshot) {
+            $lines.Add("Windows: " + (Protect-ReportText ([string]$snapshot.SystemState)))
+            $lines.Add("Сеть/DNS: " + (Protect-ReportText ([string]$snapshot.NetworkState)))
+            $lines.Add("Прокси: " + (Protect-ReportText ([string]$snapshot.ProxyState)))
+            $lines.Add("Discord: " + [string]$snapshot.DiscordState + "; Telegram Web: " + [string]$snapshot.TelegramWebState + "; Discord Fix: " + [string]$snapshot.DroverState)
+            foreach ($dir in @($snapshot.Directories)) { if ($dir) { $lines.Add("Версия Discord: " + (Protect-ReportText ([string]$dir))) } }
+        } elseif ($systemSummary) {
+            $lines.Add("Windows: " + [string]$systemSummary.Windows)
+            $lines.Add("Сеть/DNS: " + [string]$systemSummary.Network)
+            $lines.Add("Состояние компонентов: не удалось получить полный снимок")
+        } else {
+            $lines.Add("Состояние компонентов: недоступно")
+        }
+
+        $stage = "добавление диагностических данных"
         $lines.Add(""); $lines.Add("Последняя диагностика:")
-        if ($script:LastDiagnostic.Count -eq 0) { $lines.Add("Не выполнялась. Выберите «Проверить соединение» для подробностей.") }
-        foreach ($check in $script:LastDiagnostic) {
-            $lines.Add(("{0}: {1}; HTTP {2}; {3}" -f $check.Name,$check.Good,$check.Code,(Protect-ReportText $check.Detail)))
+        $lastChecks = @($script:LastDiagnostic)
+        if ($lastChecks.Count -eq 0) { $lines.Add("Не выполнялась. Выберите «Проверить соединение» для подробностей.") }
+        foreach ($check in $lastChecks) {
+            if ($null -ne $check) { $lines.Add(("{0}: {1}; HTTP {2}; {3}" -f $check.Name,$check.Good,$check.Code,(Protect-ReportText ([string]$check.Detail)))) }
+        }
+        $lines.Add(""); $lines.Add("Подробные ошибки PowerShell:")
+        $diagnosticErrors = @($script:DiagnosticErrors)
+        if ($diagnosticErrors.Count -eq 0) { $lines.Add("Зафиксированных исключений нет.") }
+        foreach ($errorEntry in $diagnosticErrors) { if ($errorEntry) { $lines.Add([string]$errorEntry); $lines.Add("") } }
+        $lines.Add(""); $lines.Add("Последние ошибки PowerShell (до 20):")
+        $recentErrors = @($global:Error | Select-Object -First 20)
+        if ($recentErrors.Count -eq 0) { $lines.Add("История ошибок PowerShell пуста.") }
+        foreach ($record in $recentErrors) {
+            if ($null -eq $record) { continue }
+            $lines.Add("----")
+            if ($record.Exception) { $lines.Add((Protect-ReportText $record.Exception.ToString())) }
+            if ($record.InvocationInfo -and $record.InvocationInfo.PositionMessage) { $lines.Add((Protect-ReportText $record.InvocationInfo.PositionMessage)) }
+            if ($record.ScriptStackTrace) { $lines.Add((Protect-ReportText $record.ScriptStackTrace)) }
         }
         $lines.Add(""); $lines.Add("События этой сессии:")
-        foreach ($event in $script:SessionEvents) { $lines.Add((Protect-ReportText $event)) }
+        foreach ($eventEntry in @($script:SessionEvents)) { if ($eventEntry) { $lines.Add((Protect-ReportText ([string]$eventEntry))) } }
+
+        $stage = "запись TXT-файла"
         [IO.File]::WriteAllLines($path,$lines.ToArray(),(New-Object Text.UTF8Encoding($true)))
         Write-C "[OK] Отчёт сохранён:" Green
         Write-C $path White
         Write-C "Просмотрите файл и при необходимости отправьте его в @pesherkino_support." Gray
         return $path
     }
-    catch { Show-ActionError $_.Exception.Message "Проверьте доступ к папке документов и попробуйте сохранить отчёт ещё раз." }
+    catch {
+        $message = "Этап: " + $stage + ". " + $_.Exception.Message
+        try { Add-DiagnosticError -ErrorRecord $_ -Context ("Не удалось сохранить локальный диагностический отчёт: " + $stage) } catch {}
+        try { Write-C ("Не удалось сохранить отчёт: " + $message) Red } catch { Write-Host ("Не удалось сохранить отчёт: " + $message) -ForegroundColor Red }
+        return $null
+    }
 }
-
 function Get-CompatibilityHome {
     $path = Join-Path $LocalDir "Compatibility"
     [void][IO.Directory]::CreateDirectory($path)
@@ -2657,7 +2944,7 @@ function Show-Compatibility {
                 '3' { Restore-Compatibility }
                 default { continue }
             }
-        } catch { Show-ActionError $_.Exception.Message "Настройки, копии и откат доступны в разделе совместимости." }
+        } catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Настройки, копии и откат доступны в разделе совместимости." }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -2667,7 +2954,7 @@ function Show-Help {
     Write-C "Помощь и поддержка" Cyan
     Write-C "1. Discord отсутствует — выберите «Установить Discord»." White
     Write-C "2. Перестал работать после обновления — «Восстановить подключение»." White
-    Write-C "3. Проблемы со входом — «Проверить соединение», затем «Сохранить отчёт»." White
+    Write-C "3. Проблемы со входом — «Проверить соединение», затем «Выгрузить логи для поддержки»." White
     Write-C "Вход выполняется в Discord: пароль и 2FA либо QR-код с телефона." Gray
     Write-C "Для Happ TUN и Zapret откройте «Совместимость с Happ / Zapret»." Yellow
     Write-C "Telegram Web: 9 включает фикс, T/10 показывает статус, D/11 отключает его." White
@@ -2681,8 +2968,9 @@ function Show-About {
     Write-C "Новости: https://t.me/pesherkinonews" White
     Write-C "Сайт: https://cabinet.netherus.com" White
     Write-C "Поддержка: https://t.me/pesherkino_support" White
-    Write-C "Подключение Discord использует Discord Drover." Gray
-    Write-C "Оригинальный проект: https://github.com/hdrover/discord-drover" Gray
+    Write-C "Подключение Discord Fix поддерживает ядра Drover (HTTP) и Droute (SOCKS5)." Gray
+    Write-C "Drover: https://github.com/hdrover/discord-drover" Gray
+    Write-C "Droute: https://github.com/snowluwu/droute" Gray
     Write-C "Telegram Web Fix: https://github.com/frdlss-prog/telegram-web-fix" Gray
 }
 
@@ -3001,7 +3289,6 @@ foreach ($line in $lines) {
 if ($kept.Count -gt 0 -and $kept[$kept.Count - 1] -ne '') { $kept.Add('') }
 $kept.Add($marker)
 foreach ($domain in $payload.Domains) { $kept.Add(([string]$payload.Ip) + ' ' + [string]$domain) }
-foreach ($domain in $payload.Domains) { $kept.Add('::1 ' + [string]$domain) }
 [IO.File]::WriteAllLines($hostsPath, $kept.ToArray(), $encoding)
 try { & (Join-Path $env:SystemRoot 'System32\ipconfig.exe') /flushdns | Out-Null } catch {}
 '@
@@ -3097,7 +3384,7 @@ function Show-TelegramWebStatus {
         else { Write-C ("Исходная резервная копия пока не создана: " + $state.BackupPath) Gray }
         if ($state.HasLastBackup) { Write-C ("Копия hosts перед последним изменением: " + $state.LastBackupPath) Gray }
     }
-    catch { Show-ActionError $_.Exception.Message "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
+    catch { Show-ActionError -Message $_.Exception.Message -ErrorRecord $_ -Advice "Повторите проверку. Если ошибка сохранится, сохраните диагностический отчёт." }
 }
 
 function Disable-TelegramWebFix {
@@ -3126,7 +3413,7 @@ function Disable-TelegramWebFix {
         if ($message -match '(?i)user.?canceled|cancelled|отмен') {
             Write-C "Запрос прав администратора отменён. Hosts не изменён." Yellow
         }
-        else { Show-ActionError $message "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
+        else { Show-ActionError -Message $message -ErrorRecord $_ -Advice "Повторите действие и подтвердите запрос UAC. Файл hosts сохраняется в резервную копию перед изменением." }
     }
 }
 
@@ -3188,27 +3475,33 @@ function Write-TuiLine {
 
 function Write-TuiStatus {
     param([string]$Name, [string]$Value, [ConsoleColor]$ValueColor, [int]$Width = 64)
-    Write-TuiLine -Text (("  " + $Name + ": ").PadRight(16) + $Value) -Color $ValueColor -Width $Width
+    $marker = if ($ValueColor -eq [ConsoleColor]::Gray -or $ValueColor -eq [ConsoleColor]::DarkGray) { "○" } else { "●" }
+    Write-Host "│ " -NoNewline -ForegroundColor DarkGray
+    Write-Host ("  " + $marker + " ") -NoNewline -ForegroundColor $ValueColor
+    $labelWidth = 18
+    Write-Host ($Name.PadRight($labelWidth) + " ") -NoNewline -ForegroundColor Gray
+    Write-Host $Value.PadRight([Math]::Max(1,$Width - 23)) -NoNewline -ForegroundColor $ValueColor
+    Write-Host " │" -ForegroundColor DarkGray
 }
 
 function Get-MenuItems {
     param([object]$Snapshot)
     return @(
-        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction },
-        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал работать"; Action = "Repair" },
-        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Прокси, API и сервер загрузки"; Action = "Status" },
-        [pscustomobject]@{ Key = "4"; Label = "Сохранить отчёт"; Hint = "Для обращения в поддержку"; Action = "Report" },
-        [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
-        [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover / Droute"; Action = "EngineSelect" },
-        [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить по файлам и исправить header"; Action = "EngineCheck" },
-        [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help" },
-        [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
-        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
-        [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Исключения, резервные копии и откат"; Action = "Compatibility" },
-        [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Подобрать рабочий IP и обновить hosts"; Action = "TelegramFix" },
-        [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Статус Telegram Web"; Hint = "Проверить запись hosts и доступность IP"; Action = "TelegramStatus" },
-        [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только свой блок из hosts"; Action = "TelegramDisable" },
-        [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit" }
+        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал подключаться"; Action = "Repair"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Проверить прокси, Discord API и сеть"; Action = "Status"; Section = "ПОДКЛЮЧЕНИЕ DISCORD FIX" },
+        [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить доступные серверы"; Action = "ProxySelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover или Droute"; Action = "EngineSelect"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить конфигурацию автоматически"; Action = "EngineCheck"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Настройки, резервные копии и откат"; Action = "Compatibility"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение Discord Fix"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "НАСТРОЙКИ DISCORD FIX" },
+        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Найти рабочий IP и обновить hosts"; Action = "TelegramFix"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Проверить Telegram Web"; Hint = "Статус hosts и доступность IP"; Action = "TelegramStatus"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только добавленные скриптом записи"; Action = "TelegramDisable"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit"; Section = "ВЫХОД" }
     )
 }
 
@@ -3271,18 +3564,24 @@ function Draw-MainMenu {
         }
     } catch {}
     Write-Host ("╭" + ("─" * ($w + 2)) + "╮") -ForegroundColor DarkGray
-    Write-TuiLine " PESHERKINO FIX" $script:Accent $w
+    Write-TuiLine " PESHERKINO FIX  ·  Диагностика и настройка подключения" $script:Accent $w
+    Write-TuiLine " Состояния компонентов отмечены цветом. Нажмите R, чтобы обновить." DarkGray $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     Write-TuiStatus "Прокси" $Snapshot.ProxyState $Snapshot.ProxyColor $w
     Write-TuiStatus "Discord" $Snapshot.DiscordState $Snapshot.DiscordColor $w
     Write-TuiStatus "Telegram Web Fix" $Snapshot.TelegramWebState $Snapshot.TelegramWebColor $w
-    Write-TuiStatus "Подключение" $Snapshot.DroverState $Snapshot.DroverColor $w
+    Write-TuiStatus "Discord Fix" $Snapshot.DroverState $Snapshot.DroverColor $w
     Write-TuiStatus "Windows" $Snapshot.SystemState $Snapshot.SystemColor $w
     Write-TuiStatus "Сеть / DNS" $Snapshot.NetworkState $Snapshot.NetworkColor $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     $rows = @()
+    $lastSection = ""
     for ($i = 0; $i -lt $items.Count; $i++) {
-        if ($items[$i].Key -in @("5","7","9","0")) { Write-TuiSeparator $w }
+        if ($items[$i].Section -and $items[$i].Section -ne $lastSection) {
+            if ($lastSection) { Write-TuiSeparator $w }
+            Write-TuiLine ("  " + $items[$i].Section) DarkCyan $w
+            $lastSection = $items[$i].Section
+        }
         $top = $null
         try { $top = [Console]::CursorTop } catch {}
         $rows += $top
@@ -3321,13 +3620,14 @@ function Wait-TuiKey {
 
 function Invoke-MenuAction {
     param([string]$Action)
+    $script:AutoUploadAttempted = $false
     switch ($Action) {
         "InstallDiscord" { Install-DiscordAndDrover }
         "Install" { Deploy-Drover -Mode Install | Out-Null }
         "Repair" { Deploy-Drover -Mode Repair | Out-Null }
         "Launch" { Show-Header; Start-DiscordForLogin }
         "Status" { Show-Status }
-        "Report" { Show-Header; Save-DiagnosticReport | Out-Null }
+        "Report" { Show-Header; Send-DiagnosticReport -Reason "Ручная выгрузка из меню" | Out-Null }
         "Help" { Show-Help }
         "About" { Show-About }
         "Compatibility" { Show-Compatibility }
@@ -3347,12 +3647,19 @@ function Show-FallbackMenu {
     while ($true) {
         Show-Header
         $snapshot = Get-MenuSnapshot
-        Write-C ("Прокси: " + $snapshot.ProxyState) $snapshot.ProxyColor
-        Write-C ("Discord: " + $snapshot.DiscordState + "; Telegram Web Fix: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState) White
-        Write-C ("Windows: " + $snapshot.SystemState + "; сеть/DNS: " + $snapshot.NetworkState) $snapshot.NetworkColor
+        Write-C ("● Прокси  " + $snapshot.ProxyState) $snapshot.ProxyColor
+        Write-C ("● Discord  " + $snapshot.DiscordState) $snapshot.DiscordColor
+        Write-C ("● Telegram Web  " + $snapshot.TelegramWebState) $snapshot.TelegramWebColor
+        Write-C ("● Discord Fix  " + $snapshot.DroverState) $snapshot.DroverColor
+        Write-C ("● Windows  " + $snapshot.SystemState) $snapshot.SystemColor
+        Write-C ("● Сеть / DNS  " + $snapshot.NetworkState) $snapshot.NetworkColor
         $items = @(Get-MenuItems $snapshot)
+        $lastSection = ""
         foreach ($item in $items) {
-            if ($item.Key -in @("5","7","9","0")) { Write-C ("─" * (Get-TuiWidth)) DarkGray }
+            if ($item.Section -and $item.Section -ne $lastSection) {
+                Write-C ("── " + $item.Section + " " + ("─" * [Math]::Max(3,(Get-TuiWidth) - $item.Section.Length - 5))) DarkCyan
+                $lastSection = $item.Section
+            }
             $displayKey = if ($item.FallbackKey) { $item.FallbackKey } else { $item.Key }
             Write-C ($displayKey + ". " + $item.Label) White
         }
@@ -3361,11 +3668,20 @@ function Show-FallbackMenu {
         $choice = Read-Host "Выберите действие"
         # Read-Host returns an empty value at EOF when stdin is redirected.
         if ($null -eq $choice -or ([Console]::IsInputRedirected -and [string]::IsNullOrEmpty($choice))) { return }
-        if ($choice -ieq "r") { $null = Get-MenuSnapshot -RefreshNetwork; continue }
+        if ($choice -ieq "r") {
+            try { $snapshot = Get-MenuSnapshot -RefreshNetwork }
+            catch {
+                $message = Protect-ReportText $_.Exception.Message
+                try { $script:DiagnosticErrors.Add("Ошибка обновления меню: " + $message) } catch {}
+                Write-C ("Не удалось обновить состояние: " + $message) Yellow
+                Read-Host "Enter для продолжения" | Out-Null
+            }
+            continue
+        }
         $item = $items | Where-Object { $_.Key -eq $choice -or $_.FallbackKey -eq $choice } | Select-Object -First 1
         if (-not $item) { continue }
         if ($item.Action -eq "Exit") { return }
-        try { Invoke-MenuAction $item.Action } catch { Show-ActionError $_.Exception.Message }
+        try { Invoke-MenuAction $item.Action } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ }
         Read-Host "Enter для продолжения" | Out-Null
     }
 }
@@ -3374,7 +3690,7 @@ function Show-Menu {
     $selected = 0
     try {
         $null = [Console]::KeyAvailable
-        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 29) { throw "Use text menu" }
+        if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt 70 -or [Console]::WindowHeight -lt 34) { throw "Use text menu" }
     }
     catch { Show-FallbackMenu; return }
     $cursorVisible = $true
@@ -3395,7 +3711,18 @@ function Show-Menu {
                 "DownArrow" { $selected = ($selected + 1) % $items.Count }
                 "S" { $selected = ($selected + 1) % $items.Count }
                 "Escape" { return }
-                "R" { $snapshot = Get-MenuSnapshot -RefreshNetwork; Draw-MainMenu $selected $snapshot }
+                "R" {
+                    try {
+                        $snapshot = Get-MenuSnapshot -RefreshNetwork
+                    }
+                    catch {
+                        $message = Protect-ReportText $_.Exception.Message
+                        try { $script:DiagnosticErrors.Add("Ошибка обновления меню: " + $message) } catch {}
+                        Write-C ("Не удалось обновить состояние: " + $message) Yellow
+                        Wait-TuiKey
+                    }
+                    Draw-MainMenu $selected $snapshot
+                }
                 "Enter" { $execute = $true }
                 default {
                     for ($i = 0; $i -lt $items.Count; $i++) {
@@ -3406,7 +3733,7 @@ function Show-Menu {
             if ($execute) {
                 if ($items[$selected].Action -eq "Exit") { return }
                 try { [Console]::CursorVisible = $true } catch {}
-                try { Invoke-MenuAction $items[$selected].Action } catch { Show-ActionError $_.Exception.Message }
+                try { Invoke-MenuAction $items[$selected].Action } catch { Show-ActionError $_.Exception.Message -ErrorRecord $_ }
                 Wait-TuiKey
                 try { [Console]::CursorVisible = $false } catch {}
                 $snapshot = Get-MenuSnapshot
@@ -3421,6 +3748,7 @@ function Show-Menu {
 }
 
 try {
+    $script:AutoUploadAttempted = $false
     if ($Action -eq "Menu") {
         Test-InstalledDiscordEngine -Startup
     }
@@ -3430,7 +3758,7 @@ try {
         "Repair" { Deploy-Drover -Mode Repair | Out-Null }
         "Uninstall" { Uninstall-PesherkinoDiscord }
         "Status" { Show-Status }
-        "Report" { Save-DiagnosticReport | Out-Null }
+        "Report" { Send-DiagnosticReport -Reason "Ручная выгрузка из меню" | Out-Null }
         "Help" { Show-Help }
         "About" { Show-About }
         "Compatibility" { Show-Compatibility }
@@ -3444,6 +3772,9 @@ try {
         "EngineCheck" { Test-InstalledDiscordEngine }
         default { Show-Menu }
     }
+}
+catch {
+    Show-ActionError -ErrorRecord $_ -Advice "Произошла непредвиденная ошибка. Подробный стек вызовов включён в архив диагностики."
 }
 finally {
     try {
