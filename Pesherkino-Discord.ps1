@@ -268,7 +268,8 @@ function Send-DiagnosticReport {
                 try { $url = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
             } finally { $response.Dispose() }
         } finally { [Net.ServicePointManager]::SecurityProtocol = $oldTls }
-        if (-not ($url.StartsWith("https://") -and $url.Contains(".beacon.host"))) { throw "Beacon вернул неожиданный ответ: $(Protect-ReportText $url)" }
+        $uploadUri = $null
+        if (-not [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uploadUri) -or $uploadUri.Scheme -ne "https" -or ($uploadUri.Host -ne "beacon.host" -and -not $uploadUri.Host.EndsWith(".beacon.host",[StringComparison]::OrdinalIgnoreCase))) { throw "Beacon вернул неожиданный адрес загрузки: $(Protect-ReportText $url)" }
         Write-C ""
         Write-C "[OK] Логи успешно загружены." Green
         Write-C "Ссылка для поддержки (действует около 24 часов):" Gray
