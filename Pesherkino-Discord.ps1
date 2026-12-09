@@ -3382,27 +3382,32 @@ function Write-TuiLine {
 
 function Write-TuiStatus {
     param([string]$Name, [string]$Value, [ConsoleColor]$ValueColor, [int]$Width = 64)
-    Write-TuiLine -Text (("  " + $Name + ": ").PadRight(16) + $Value) -Color $ValueColor -Width $Width
+    $marker = if ($ValueColor -eq [ConsoleColor]::Gray -or $ValueColor -eq [ConsoleColor]::DarkGray) { "○" } else { "●" }
+    Write-Host "│ " -NoNewline -ForegroundColor DarkGray
+    Write-Host ("  " + $marker + " ") -NoNewline -ForegroundColor $ValueColor
+    Write-Host ($Name.PadRight(14) + " ") -NoNewline -ForegroundColor Gray
+    Write-Host $Value.PadRight([Math]::Max(1,$Width - 19)) -NoNewline -ForegroundColor $ValueColor
+    Write-Host " │" -ForegroundColor DarkGray
 }
 
 function Get-MenuItems {
     param([object]$Snapshot)
     return @(
-        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction },
-        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал работать"; Action = "Repair" },
-        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Прокси, API и сервер загрузки"; Action = "Status" },
-        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Создать архив и получить ссылку"; Action = "Report" },
-        [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить серверы и выбрать вручную"; Action = "ProxySelect" },
-        [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover / Droute"; Action = "EngineSelect" },
-        [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить по файлам и исправить header"; Action = "EngineCheck" },
-        [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help" },
-        [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About" },
-        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Сам Discord останется"; Action = "Uninstall" },
-        [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Исключения, резервные копии и откат"; Action = "Compatibility" },
-        [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Подобрать рабочий IP и обновить hosts"; Action = "TelegramFix" },
-        [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Статус Telegram Web"; Hint = "Проверить запись hosts и доступность IP"; Action = "TelegramStatus" },
-        [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только свой блок из hosts"; Action = "TelegramDisable" },
-        [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit" }
+        [pscustomobject]@{ Key = "1"; Label = $Snapshot.PrimaryLabel; Hint = $Snapshot.PrimaryHint; Action = $Snapshot.PrimaryAction; Section = "ПОДКЛЮЧЕНИЕ" },
+        [pscustomobject]@{ Key = "2"; Label = "Восстановить подключение"; Hint = "Если Discord перестал подключаться"; Action = "Repair"; Section = "ПОДКЛЮЧЕНИЕ" },
+        [pscustomobject]@{ Key = "3"; Label = "Проверить соединение"; Hint = "Проверить прокси, Discord API и сеть"; Action = "Status"; Section = "ПОДКЛЮЧЕНИЕ" },
+        [pscustomobject]@{ Key = "4"; Label = "Выгрузить логи для поддержки"; Hint = "Собрать отчёт и получить ссылку"; Action = "Report"; Section = "ПОДКЛЮЧЕНИЕ" },
+        [pscustomobject]@{ Key = "P"; FallbackKey = "12"; Label = "Выбрать прокси-сервер"; Hint = "Проверить доступные серверы"; Action = "ProxySelect"; Section = "НАСТРОЙКИ" },
+        [pscustomobject]@{ Key = "E"; FallbackKey = "13"; Label = "Выбрать ядро Discord Fix"; Hint = "Drover или Droute"; Action = "EngineSelect"; Section = "НАСТРОЙКИ" },
+        [pscustomobject]@{ Key = "C"; FallbackKey = "14"; Label = "Проверить установленное ядро"; Hint = "Определить конфигурацию автоматически"; Action = "EngineCheck"; Section = "НАСТРОЙКИ" },
+        [pscustomobject]@{ Key = "5"; Label = "Помощь и поддержка"; Hint = ""; Action = "Help"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "6"; Label = "О Pesherkino"; Hint = ""; Action = "About"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "7"; Label = "Удалить подключение"; Hint = "Discord останется установленным"; Action = "Uninstall"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "8"; Label = "Совместимость с Happ / Zapret"; Hint = "Настройки, резервные копии и откат"; Action = "Compatibility"; Section = "ПОДДЕРЖКА И УПРАВЛЕНИЕ" },
+        [pscustomobject]@{ Key = "9"; Label = "Починить Telegram Web"; Hint = "Найти рабочий IP и обновить hosts"; Action = "TelegramFix"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "T"; FallbackKey = "10"; Label = "Проверить Telegram Web"; Hint = "Статус hosts и доступность IP"; Action = "TelegramStatus"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "D"; FallbackKey = "11"; Label = "Отключить Telegram Web Fix"; Hint = "Удалить только добавленные скриптом записи"; Action = "TelegramDisable"; Section = "TELEGRAM WEB" },
+        [pscustomobject]@{ Key = "0"; Label = "Выход"; Hint = ""; Action = "Exit"; Section = "ВЫХОД" }
     )
 }
 
@@ -3465,7 +3470,8 @@ function Draw-MainMenu {
         }
     } catch {}
     Write-Host ("╭" + ("─" * ($w + 2)) + "╮") -ForegroundColor DarkGray
-    Write-TuiLine " PESHERKINO FIX" $script:Accent $w
+    Write-TuiLine " PESHERKINO FIX  ·  Диагностика и настройка подключения" $script:Accent $w
+    Write-TuiLine " Состояния компонентов отмечены цветом. Нажмите R, чтобы обновить." DarkGray $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     Write-TuiStatus "Прокси" $Snapshot.ProxyState $Snapshot.ProxyColor $w
     Write-TuiStatus "Discord" $Snapshot.DiscordState $Snapshot.DiscordColor $w
@@ -3475,8 +3481,13 @@ function Draw-MainMenu {
     Write-TuiStatus "Сеть / DNS" $Snapshot.NetworkState $Snapshot.NetworkColor $w
     Write-Host ("├" + ("─" * ($w + 2)) + "┤") -ForegroundColor DarkGray
     $rows = @()
+    $lastSection = ""
     for ($i = 0; $i -lt $items.Count; $i++) {
-        if ($items[$i].Key -in @("5","7","9","0")) { Write-TuiSeparator $w }
+        if ($items[$i].Section -and $items[$i].Section -ne $lastSection) {
+            Write-TuiSeparator $w
+            Write-TuiLine ("  " + $items[$i].Section) DarkCyan $w
+            $lastSection = $items[$i].Section
+        }
         $top = $null
         try { $top = [Console]::CursorTop } catch {}
         $rows += $top
@@ -3546,8 +3557,12 @@ function Show-FallbackMenu {
         Write-C ("Discord: " + $snapshot.DiscordState + "; Telegram Web Fix: " + $snapshot.TelegramWebState + "; подключение: " + $snapshot.DroverState) White
         Write-C ("Windows: " + $snapshot.SystemState + "; сеть/DNS: " + $snapshot.NetworkState) $snapshot.NetworkColor
         $items = @(Get-MenuItems $snapshot)
+        $lastSection = ""
         foreach ($item in $items) {
-            if ($item.Key -in @("5","7","9","0")) { Write-C ("─" * (Get-TuiWidth)) DarkGray }
+            if ($item.Section -and $item.Section -ne $lastSection) {
+                Write-C ("── " + $item.Section + " " + ("─" * [Math]::Max(3,(Get-TuiWidth) - $item.Section.Length - 5))) DarkCyan
+                $lastSection = $item.Section
+            }
             $displayKey = if ($item.FallbackKey) { $item.FallbackKey } else { $item.Key }
             Write-C ($displayKey + ". " + $item.Label) White
         }
