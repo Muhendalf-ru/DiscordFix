@@ -1,4 +1,4 @@
-$Action = "Menu"
+﻿$Action = "Menu"
 $AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect","EngineCheck")
 
 if ($args.Count -gt 0) {
