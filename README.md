@@ -20,6 +20,7 @@ iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesher
 - Проверка статуса Telegram Web Fix и доступности выбранного IP; отключение фикса удаляет только отмеченный скриптом блок из `hosts`.
 - Проверка актуального релиза и SHA-256, если digest опубликован GitHub.
 - Проверка реального HTTP CONNECT до Discord через proxy.
+- Проверка HTTPS-доступа к `updates.discord.com` через proxy перед выбором сервера.
 - Проверка, что посторонние сайты через proxy заблокированы.
 
 ## Серверный SOCKS5 для Droute
