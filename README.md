@@ -7,8 +7,12 @@
 Откройте PowerShell и выполните:
 
 ```powershell
-iex (irm ("https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesherkino-Discord.ps1?nocache=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
+$url = "https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesherkino-Discord.ps1?nocache=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+$script = (Invoke-RestMethod -Uri $url).ToString().TrimStart([char]0xFEFF)
+Invoke-Expression $script
 ```
+
+Загрузка удаляет возможный невидимый UTF-8 BOM (`U+FEFF`) в начале ответа перед выполнением. Это обеспечивает корректный запуск в Windows PowerShell 5.1, если источник или HTTP-слой возвращает BOM.
 
 ## Возможности
 
