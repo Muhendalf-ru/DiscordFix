@@ -1035,7 +1035,7 @@ function Test-ProxyDiscordUpdater {
                 $statusCode=[int]$response.StatusCode
             } else { throw }
         }
-        return [pscustomobject]@{Success=($statusCode -ge 200 -and $statusCode -lt 500);StatusCode=$statusCode;StatusLine="Discord Updater HTTPS response";ElapsedMs=[int]$watch.ElapsedMilliseconds}
+        return [pscustomobject]@{Success=($statusCode -ge 200 -and $statusCode -lt 500 -and $statusCode -ne 403);StatusCode=$statusCode;StatusLine="Discord Updater HTTPS response";ElapsedMs=[int]$watch.ElapsedMilliseconds}
     }
     catch {
         try {if($_.Exception.Response){$statusCode=[int]$_.Exception.Response.StatusCode}} catch {}
@@ -2038,6 +2038,7 @@ function Get-ProxySnapshot {
         $state = "Работает · " + $selected.Host + " · " + $selected.LatencyMs + " мс"
         $color = [ConsoleColor]::Green
         $discordResult = $selected.Discord
+        $updaterResult = $selected.Updater
         $blockedResult = $selected.Blocked
     }
     else {
@@ -2046,6 +2047,7 @@ function Get-ProxySnapshot {
         $state = "Нет подходящего прокси"
         $color = [ConsoleColor]::Red
         $discordResult = if ($first) { $first.Discord } else { $null }
+        $updaterResult = if ($first) { $first.Updater } else { $null }
         $blockedResult = if ($first) { $first.Blocked } else { $null }
     }
     $script:ProxyCandidates = $candidates
@@ -2055,6 +2057,7 @@ function Get-ProxySnapshot {
         SelectedHost = $(if ($selected) { $selected.Host } else { $null })
         SelectedLatencyMs = $(if ($selected) { $selected.LatencyMs } else { 0 })
         Discord = $discordResult
+        Updater = $updaterResult
         Blocked = $blockedResult
         State = $state
         Color = $color
