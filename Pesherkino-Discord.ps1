@@ -802,6 +802,18 @@ function Install-DiscordApplication {
 }
 
 function Start-DiscordForLogin {
+    # Do not start a second Electron instance: it can exit immediately and
+    # produce "Quitting secondary instance" plus transient Crashpad/cache errors.
+    $running = @()
+    foreach ($processName in @("Discord", "DiscordPTB", "DiscordCanary")) {
+        $running += @(Get-Process -Name $processName -ErrorAction SilentlyContinue)
+    }
+    if ($running.Count -gt 0) {
+        Write-C "[OK] Discord уже запущен. Повторный экземпляр не создаю." Green
+        Write-C "Если окно не отображается, проверьте значок Discord в системном трее." Gray
+        return
+    }
+
     $network = Get-ProxySnapshot -Refresh
     if (-not $network.SelectedHost) { throw "Оба прокси недоступны. Discord не запущен." }
 
@@ -809,28 +821,46 @@ function Start-DiscordForLogin {
     foreach ($dir in @(Get-ActiveDiscordDirs)) {
         if ((Get-DroverState -Dir $dir) -ne "Pesherkino") { continue }
 
-        if($script:Engine -eq "drover") {
+        if ($script:Engine -eq "drover") {
             # Drover configuration is generated only for the Drover engine.
             $iniPath = Join-Path $dir "drover.ini"
             $ini = "[drover]" + [Environment]::NewLine + "proxy = " + $ProxyUri + [Environment]::NewLine
-            [IO.File]::WriteAllText($iniPath,$ini,[Text.Encoding]::ASCII)
+            [IO.File]::WriteAllText($iniPath, $ini, [Text.Encoding]::ASCII)
         }
 
-        foreach ($exe in @("Discord.exe","DiscordPTB.exe","DiscordCanary.exe")) {
+        foreach ($exe in @("Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe")) {
             $path = Join-Path $dir $exe
             if (Test-Path -LiteralPath $path -PathType Leaf) {
-                $candidates += [pscustomobject]@{ Directory = $dir; Path = $path; Stable = ($exe -eq "Discord.exe") }
+                $candidates += [pscustomobject]@{
+                    Directory = $dir
+                    Path = $path
+                    Stable = ($exe -eq "Discord.exe")
+                }
                 break
             }
         }
     }
-    $target = $candidates | Sort-Object Stable -Descending | Select-Object -First 1
-    if (-not $target) { throw "Актуальная версия Discord с настроенным подключением не найдена. Выберите «Восстановить подключение»." }
 
-    Start-Process -FilePath $target.Path -WorkingDirectory $target.Directory | Out-Null
-    $activePort = if($script:Engine -eq "droute"){$DrouteProxyPort}else{$ProxyPort}
-    Write-C ("[OK] Discord запущен через " + $ProxyHost + ":" + $activePort + ".") Green
+    $target = $candidates | Sort-Object Stable -Descending | Select-Object -First 1
+    if (-not $target) {
+        throw "Актуальная версия Discord с настроенным подключением не найдена. Выберите «Восстановить подключение»."
+    }
+
+    # Use ProcessStartInfo with an explicitly empty argument string.
+    # This prevents PESHERKINO FIX from forwarding accidental CLI switches.
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $target.Path
+    $startInfo.WorkingDirectory = $target.Directory
+    $startInfo.Arguments = ""
+    $startInfo.UseShellExecute = $false
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    if (-not $process) { throw "Windows не смогла создать процесс Discord.exe." }
+
+    $activePort = if ($script:Engine -eq "droute") { $DrouteProxyPort } else { $ProxyPort }
+    Write-C ("[OK] Команда запуска Discord отправлена через " + $ProxyHost + ":" + $activePort + ".") Green
     Write-C "Войдите в окне Discord: почта/пароль и 2FA либо QR-код с телефона." White
+    $process.Dispose()
 }
 function Install-DiscordAndDrover {
     Show-Header
