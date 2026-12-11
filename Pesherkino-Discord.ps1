@@ -1006,6 +1006,48 @@ function Test-ProxyDiscordApi {
     }
 }
 
+
+function Test-ProxyDiscordUpdater {
+    param([Parameter(Mandatory=$true)][string]$ProxyServer)
+    $oldTls=[Net.ServicePointManager]::SecurityProtocol
+    $response=$null
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $statusCode=0
+    try {
+        [Net.ServicePointManager]::SecurityProtocol=$oldTls -bor [Net.SecurityProtocolType]::Tls12
+        $installId=[guid]::NewGuid().ToString()
+        $uri="https://updates.discord.com/distributions/app/manifests/latest?install_id=$installId&channel=stable&platform=win&arch=x64&platform_version=10.0&client_version=101316"
+        $request=[Net.HttpWebRequest]::Create($uri)
+        $request.Proxy=New-Object Net.WebProxy("http://"+$ProxyServer+":"+$ProxyPort)
+        $request.Method="GET"
+        $request.UserAgent="Discord/1.0.9273"
+        $request.Timeout=12000
+        $request.ReadWriteTimeout=12000
+        $request.AllowAutoRedirect=$false
+        $request.KeepAlive=$false
+        try {
+            $response=$request.GetResponse()
+            $statusCode=[int]$response.StatusCode
+        }
+        catch [Net.WebException] {
+            if ($_.Exception.Response) {
+                $response=$_.Exception.Response
+                $statusCode=[int]$response.StatusCode
+            } else { throw }
+        }
+        return [pscustomobject]@{Success=($statusCode -ge 200 -and $statusCode -lt 500);StatusCode=$statusCode;StatusLine="Discord Updater HTTPS response";ElapsedMs=[int]$watch.ElapsedMilliseconds}
+    }
+    catch {
+        try {if($_.Exception.Response){$statusCode=[int]$_.Exception.Response.StatusCode}} catch {}
+        return [pscustomobject]@{Success=$false;StatusCode=$statusCode;StatusLine=(Protect-ReportText $_.Exception.Message);ElapsedMs=[int]$watch.ElapsedMilliseconds}
+    }
+    finally {
+        if($response){try{$response.Close()}catch{}}
+        [Net.ServicePointManager]::SecurityProtocol=$oldTls
+        $watch.Stop()
+    }
+}
+
 function Test-PesherkinoProxy {
     param([switch]$Quiet)
 
@@ -1922,18 +1964,21 @@ function Get-ProxySnapshot {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $discord = Test-ProxyConnect -TargetHost "discord.com" -ProxyServer $candidateHost
         $api = $null
+        $updater = $null
         $blocked = $null
         if ($discord.Success) {
             $api = Test-ProxyDiscordApi -ProxyServer $candidateHost
             if ($api.Success) {
-                $blocked = Test-ProxyConnect -TargetHost "example.com" -ProxyServer $candidateHost
+                $updater = Test-ProxyDiscordUpdater -ProxyServer $candidateHost
+                if ($updater.Success) { $blocked = Test-ProxyConnect -TargetHost "example.com" -ProxyServer $candidateHost }
             }
         }
-        $valid = ($discord.Success -and $api -and $api.Success -and $blocked -and $blocked.StatusCode -eq 403)
+        $valid = ($discord.Success -and $api -and $api.Success -and $updater -and $updater.Success -and $blocked -and $blocked.StatusCode -eq 403)
         if (-not $discord.Success) { $detail = $discord.StatusLine }
         elseif (-not $api -or -not $api.Success) { $detail = if ($api) { $api.StatusLine } else { "Discord API не проверен" } }
+        elseif (-not $updater -or -not $updater.Success) { $detail = if ($updater) { "Discord Updater: "+$updater.StatusLine } else { "Discord Updater не проверен" } }
         elseif (-not $blocked -or $blocked.StatusCode -ne 403) { $detail = "Фильтр example.com не подтвердил HTTP 403" }
-        else { $detail = "Все проверки пройдены" }
+        else { $detail = "Discord API и Updater доступны; все проверки пройдены" }
         $watch.Stop()
         $candidates += [pscustomobject]@{
             Host = $candidateHost
@@ -1941,6 +1986,7 @@ function Get-ProxySnapshot {
             Success = [bool]$valid
             Discord = $discord
             Api = $api
+            Updater = $updater
             Blocked = $blocked
             LatencyMs = [int]$watch.ElapsedMilliseconds
             Detail = $detail
@@ -1953,18 +1999,21 @@ function Get-ProxySnapshot {
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $discord = Test-ProxyConnect -TargetHost "discord.com" -ProxyServer $candidateHost
             $api = $null
+            $updater = $null
             $blocked = $null
             if ($discord.Success) {
                 $api = Test-ProxyDiscordApi -ProxyServer $candidateHost
                 if ($api.Success) {
-                    $blocked = Test-ProxyConnect -TargetHost "example.com" -ProxyServer $candidateHost
+                    $updater = Test-ProxyDiscordUpdater -ProxyServer $candidateHost
+                    if ($updater.Success) { $blocked = Test-ProxyConnect -TargetHost "example.com" -ProxyServer $candidateHost }
                 }
             }
-            $valid = ($discord.Success -and $api -and $api.Success -and $blocked -and $blocked.StatusCode -eq 403)
+            $valid = ($discord.Success -and $api -and $api.Success -and $updater -and $updater.Success -and $blocked -and $blocked.StatusCode -eq 403)
             if (-not $discord.Success) { $detail = $discord.StatusLine }
             elseif (-not $api -or -not $api.Success) { $detail = if ($api) { $api.StatusLine } else { "Discord API не проверен" } }
+            elseif (-not $updater -or -not $updater.Success) { $detail = if ($updater) { "Discord Updater: "+$updater.StatusLine } else { "Discord Updater не проверен" } }
             elseif (-not $blocked -or $blocked.StatusCode -ne 403) { $detail = "Фильтр example.com не подтвердил HTTP 403" }
-            else { $detail = "Все проверки пройдены (резервный IP)" }
+            else { $detail = "Discord API и Updater доступны (резервный IP)" }
             $watch.Stop()
             $candidates += [pscustomobject]@{
                 Host = $candidateHost
@@ -1972,6 +2021,7 @@ function Get-ProxySnapshot {
                 Success = [bool]$valid
                 Discord = $discord
                 Api = $api
+                Updater = $updater
                 Blocked = $blocked
                 LatencyMs = [int]$watch.ElapsedMilliseconds
                 Detail = $detail
@@ -2402,6 +2452,7 @@ function Show-Status {
         [pscustomobject]@{ Name = "Посторонние сайты запрещены"; Good = ($network.Blocked -and $network.Blocked.StatusCode -eq 403); Code = $(if ($network.Blocked) { $network.Blocked.StatusCode } else { 0 }); Detail = $(if ($network.Blocked) { $network.Blocked.StatusLine } else { "Не проверено: прокси недоступен" }) },
         [pscustomobject]@{ Name = "Gateway · CONNECT"; Good = $gateway.Success; Code = $gateway.StatusCode; Detail = $gateway.StatusLine },
         [pscustomobject]@{ Name = "API Discord · HTTPS"; Good = $api.Success; Code = $api.StatusCode; Detail = $apiDetail },
+        [pscustomobject]@{ Name = "Discord Updater · HTTPS"; Good = $network.Updater.Success; Code = $network.Updater.StatusCode; Detail = $network.Updater.StatusLine },
         [pscustomobject]@{ Name = "Установщик · HTTPS и CDN"; Good = $download.Success; Code = $download.StatusCode; Detail = $download.Detail }
     )
     Write-Host ""
