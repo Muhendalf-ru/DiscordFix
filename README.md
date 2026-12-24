@@ -4,13 +4,19 @@
 
 ## Быстрый запуск
 
-Откройте PowerShell и выполните:
+Перед запуском из интернета просмотрите скрипт и запускайте только доверенную ветку. Тестовая ветка изменений: `cline/privacy-safety-fixes`.
 
 ```powershell
-$url = "https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/main/Pesherkino-Discord.ps1?nocache=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
-$script = (Invoke-RestMethod -Uri $url).ToString().TrimStart([char]0xFEFF)
-Invoke-Expression $script
+$url = "https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/cline/privacy-safety-fixes/Pesherkino-Discord.ps1"
+$path = Join-Path $env:TEMP 'Pesherkino-Discord-test.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+notepad $path # Проверьте содержимое перед запуском
+# После проверки:
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $path
 ```
+
+Запуск в этой ветке не меняет `main`. Изменённая версия запрашивает явное подтверждение перед отправкой диагностического архива; `-NoUpload` сохраняет логи локально.
+
 
 Загрузка удаляет возможный невидимый UTF-8 BOM (`U+FEFF`) в начале ответа перед выполнением. Это обеспечивает корректный запуск в Windows PowerShell 5.1, если источник или HTTP-слой возвращает BOM.
 
