@@ -1,4 +1,5 @@
 $Action = "Menu"
+$NoUpload = $false
 $AllowedActions = @("Menu","Install","InstallDiscord","Repair","Uninstall","Status","Report","Help","About","Compatibility","Happ","Zapret","TelegramFix","TelegramStatus","TelegramDisable","ProxySelect","EngineSelect","EngineCheck")
 
 if ($args.Count -gt 0) {
@@ -16,6 +17,7 @@ if ($args.Count -gt 0) {
             continue
         }
 
+        if ($argValue -ieq "-NoUpload") { $NoUpload = $true; continue }
         if ($AllowedActions -contains $argValue) {
             $Action = $argValue
         }
@@ -114,16 +116,22 @@ $script:Accent = [ConsoleColor]::DarkYellow
 
 function Protect-ReportText {
     param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
     foreach ($entry in @(
         @{ Value = $env:LOCALAPPDATA; Label = "%LOCALAPPDATA%" },
-        @{ Value = $env:USERPROFILE; Label = "%USERPROFILE%" }
+        @{ Value = $env:USERPROFILE; Label = "%USERPROFILE%" },
+        @{ Value = $env:COMPUTERNAME; Label = "[pc]" },
+        @{ Value = $env:USERNAME; Label = "[user]" }
     )) {
-        if ($entry.Value) { $Text = $Text -replace [regex]::Escape($entry.Value), $entry.Label }
+        if ($entry.Value -and $entry.Value.Length -gt 2) { $Text = $Text -replace [regex]::Escape($entry.Value), $entry.Label }
     }
     $Text = $Text -replace '(?i)(https?://)[^/\s@]+@', '$1[credentials]@'
     $Text = $Text -replace '(?im)((?:authorization|cookie)\s*[=:]\s*)[^\r\n]+', '$1[hidden]'
     $Text = $Text -replace '(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*', '$1[hidden]'
-    return ($Text -replace '(?i)((?:token|password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret)\s*[=:]\s*)[^\s;]+', '$1[hidden]')
+    $Text = $Text -replace '[\w-]{24,28}\.[\w-]{6}\.[\w-]{27,38}', '[discord-token]'
+    $Text = $Text -replace '[\w.+-]+@[\w-]+\.[\w.-]+', '[email]'
+    $Text = $Text -replace '\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b', '[ip]'
+    return ($Text -replace '(?i)("?(?:token|password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret)"?\s*[=:]\s*)("[^"]*"|[^\s;,]+)', '$1[hidden]')
 }
 
 function Write-Accent {
@@ -186,7 +194,7 @@ function Get-DiagnosticUploadCooldown {
     $path = Get-DiagnosticUploadCooldownPath
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
     try {
-        $until = [DateTimeOffset]::Parse((Get-Content -LiteralPath $path -Raw -ErrorAction Stop).Trim())
+        $until = [DateTimeOffset]::ParseExact((Get-Content -LiteralPath $path -Raw -ErrorAction Stop).Trim(), "o", [Globalization.CultureInfo]::InvariantCulture)
         if ($until -gt [DateTimeOffset]::Now) { return $until }
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     } catch { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
@@ -306,7 +314,7 @@ function Send-DiagnosticReport {
 }
 
 function Show-ActionError {
-    param([string]$Message,[string]$Advice = "Повторите действие. Скрипт попытается загрузить подробный диагностический архив; при недоступности сервиса сохранит локальную копию.",[object]$ErrorRecord)
+    param([string]$Message,[string]$Advice = "Повторите действие. Диагностика будет сохранена локально; отправка выполняется только после подтверждения.",[object]$ErrorRecord)
     if ($ErrorRecord) {
         Add-DiagnosticError -ErrorRecord $ErrorRecord -Context "Сбой операции PESHERKINO FIX"
         if ([string]::IsNullOrWhiteSpace($Message)) { $Message = [string]$ErrorRecord.Exception.Message }
@@ -315,7 +323,11 @@ function Show-ActionError {
     Write-C ("Что сделать: " + $Advice) Yellow
     if (-not $script:AutoUploadAttempted) {
         $script:AutoUploadAttempted = $true
-        Send-DiagnosticReport -Reason $Message | Out-Null
+        if ($NoUpload) { Save-DiagnosticReport | Out-Null; return }
+        $answer = "n"
+        if (-not [Console]::IsInputRedirected) { $answer = Read-Host "Сохранить отчёт и отправить архив на beacon.host? (y/N)" }
+        if ($answer -ieq "y") { Send-DiagnosticReport -Reason $Message | Out-Null }
+        else { Save-DiagnosticReport | Out-Null }
     }
 }
 
@@ -1562,11 +1574,12 @@ function Deploy-Droute {
         if(-not $asset){throw "В последнем релизе Droute не найден droute.zip."}
         $zip=Join-Path $work "droute.zip"
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -Headers $headers -UseBasicParsing
-        if($asset.digest -and ([string]$asset.digest).StartsWith("sha256:")) {
-            $expected=([string]$asset.digest).Substring(7).ToLowerInvariant()
-            $actual=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if($actual -ne $expected){throw "SHA256 архива Droute не совпадает с GitHub Release."}
+        if (-not $asset.digest -or -not ([string]$asset.digest).StartsWith("sha256:", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "GitHub Release не предоставил SHA256 для Droute; установка отменена."
         }
+        $expected=([string]$asset.digest).Substring(7).ToLowerInvariant()
+        $actual=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if($actual -ne $expected){throw "SHA256 архива Droute не совпадает с GitHub Release."}
         $extract=Join-Path $work "extract"
         Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
         $installer=Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "droute.exe" | Select-Object -First 1
