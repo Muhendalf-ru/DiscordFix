@@ -9,7 +9,11 @@
 ```powershell
 $url = "https://raw.githubusercontent.com/Muhendalf-ru/DiscordFix/cline/privacy-safety-fixes/Pesherkino-Discord.ps1"
 $path = Join-Path $env:TEMP 'Pesherkino-Discord-test.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+$source = Invoke-WebRequest -UseBasicParsing -Uri $url
+# Windows PowerShell 5.1 assumes ANSI for downloaded scripts without a BOM.
+# Write UTF-8 with BOM so Russian text parses correctly on PS 5.1 and PS 7.
+$utf8Bom = New-Object System.Text.UTF8Encoding($true)
+[System.IO.File]::WriteAllText($path, [string]$source.Content, $utf8Bom)
 notepad $path # Проверьте содержимое перед запуском
 # После проверки:
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $path
